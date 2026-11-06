@@ -77,3 +77,7 @@ cargo test --locked        # THE check: recorder, every asker, the gate, the sch
 cargo run                  # against a broker on 127.0.0.1:1883 (APK_MQTT_HOST / APK_MQTT_PORT), the checkout's INSTRUMENTS
 docker build -f ../Docker/Dockerfile .   # the image, from SRC/ alone
 ```
+
+<!-- wiki:smoke -->
+**Smoke test** — ✅ PASS 2/2 since 2026-11-05 21:33 EST — [results](Documentation/%F0%9F%A7%A9Manual%20and%20Artifacts/SMOKE.md)
+<!-- /wiki:smoke -->

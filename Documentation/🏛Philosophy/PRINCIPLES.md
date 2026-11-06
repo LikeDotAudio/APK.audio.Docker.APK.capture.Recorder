@@ -12,6 +12,6 @@ The rules the data recorder keeps, each with the code that keeps it (in `SRC/src
 | **Nothing stacked blind.** Every query is learned alone first; a loser is an SCPI command error only (-1xx), and is never asked again. | `askers::is_loser`, `nabber::plan`, `reader::plan`, `nab_known` in `store.rs` | — |
 | **Unreachable rules nothing out.** A silence or a bounce backs off, doubling; a bounced unit waits the longest at once. | `askers::backoff`, `reader::failed` | — |
 | **No device lists.** Every command comes from the model's own library file; tunables in `config.ini`. | `library.rs`, `config.rs` | — |
-| **A schema, not a guess.** A rig is `contracts/proto/capture_rig.proto`, zlib'd; the copy and the shared vector are held by tests. | `rig.rs` (`fields_are_numbered_as_the_schema_says`, `the_snapshot_bytes_are_the_contracts_vectors`) | — |
+| **A schema, not a guess.** A rig is `contracts/proto/capture_rig.proto`, zlib'd; the SDK ships the schema and the shared vector, and tests hold the encoder to both. | `rig.rs` (`fields_are_numbered_as_the_schema_says`, `the_snapshot_bytes_are_the_contracts_vectors`) | — |
 | **The database is history, the slot is the present.** Every kept kind fills its retained `System/Captures/<kind>/<device>`, checked against the contracts' rule, and all are restated on reconnect. | `Recorder::fill`, `slots.rs`, `Recorder::flush` (`restate`) | — |
 | **The bus client survives reconnects.** `max_packet` raised (rumqttc drops larger messages silently), subscription renewed on every ConnAck. | `main.rs` | — |

@@ -53,8 +53,8 @@ Started with the portal broker (`POD.databus/DATABUS.Broker.MQTT/Docker/docker-c
 | `APK.audio/System/Captures/Setup/<device>` | out | yes | a person's setup (OsApi's `setups.sqlite`), restated on every reconnect |
 | `APK.audio/System/Agents/capture-recorder` | out | yes | the contract's `AgentHeartbeat`; last will `offline` |
 
-Every capture slot is checked against the contracts' rule first (`src/slots.rs`, a test-held
-copy of `contracts/src/capture-rule.ts`'s `captureSlots`). The session is the plugin runner's,
+Every capture slot is checked against the contracts' rule first (`src/slots.rs`, the SDK's
+`apkaudio_contracts::capture_rule`). The session is the plugin runner's,
 with `max_packet` raised to 8 MiB (`APK_RECORDER_MAX_PACKET`) and the subscription renewed on
 every ConnAck.
 
@@ -64,7 +64,7 @@ Tables `reads`, `rigs`, `attention`, `screens`, `blobs`, `nab_known` as they alw
 `agent` — this agent's status (every asker's per-unit state) every `status_every_s`, which
 OsApi shows as `recorder` at `/api/os/captures`. `rigs.state` is
 [`contracts/proto/capture_rig.proto`](../../../contracts/proto/capture_rig.proto) `RigSnapshot`,
-zlib-compressed (`SRC/contracts/capture_rig.proto` is a copy `cargo test` holds equal):
+zlib-compressed; the SDK tag ships the schema and its vectors (`apkaudio_contracts::capture_rule::RIG_SCHEMA`, `RIG_VECTORS`), which `cargo test` holds the encoder to:
 
 ```bash
 python3 -c "import sqlite3,zlib,sys; sys.stdout.buffer.write(zlib.decompress(sqlite3.connect('captures.sqlite').execute('SELECT state FROM rigs ORDER BY ts DESC LIMIT 1').fetchone()[0]))" \
@@ -75,7 +75,7 @@ python3 -c "import sqlite3,zlib,sys; sys.stdout.buffer.write(zlib.decompress(sql
 
 ```bash
 cd SRC
-cargo test --locked        # THE check: recorder, every asker, the gate, the schema and vector copies
+cargo test --locked        # THE check: recorder, every asker, the gate, the relay, the SDK's schema and vectors
 cargo run                  # against a broker on 127.0.0.1:1883 (APK_MQTT_HOST / APK_MQTT_PORT), the checkout's INSTRUMENTS
 docker build -f ../Docker/Dockerfile .   # the image, from SRC/ alone
 ```

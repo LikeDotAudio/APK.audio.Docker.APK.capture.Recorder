@@ -3,9 +3,8 @@
 #   docker build -f PODS/POD.THICK/CAPTURE.Recorder/Docker/Dockerfile PODS/POD.THICK/CAPTURE.Recorder/SRC
 # THE BUILD CONTEXT IS THIS STACK'S SRC/ AND NOTHING ELSE (`context: ../SRC`):
 # apkaudio-contracts and apk-plugin-runner come from the APK.plugin.SDK git tag
-# named in SRC/Cargo.toml, and the two contract files the tag does not ship yet
-# (the capture-slot rule, the state words) and the rig schema are copies in
-# SRC/contracts/ that `cargo test` holds equal to the checkout's contracts/.
+# named in SRC/Cargo.toml (sdk-v2.2), which also carries the capture-slot rule,
+# the state words, the rig schema and the unit gate (ROAD-3554) — nothing is copied.
 #
 # NO INSTRUMENTS IN THE IMAGE, ON PURPOSE. The library is bind-mounted read-only
 # (docker-compose.yml) so an edit to a model's api.json reaches the next unit

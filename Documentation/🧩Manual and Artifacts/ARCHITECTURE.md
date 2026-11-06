@@ -24,7 +24,7 @@ flush ─► rigs (changed, due) ─► Captures/Rig ; restate Rig/Qualified/Set
 | `askers/shooter.rs` | screen dumps on a ladder (off by default) |
 | `rig.rs` | `RigSnapshot` (prost derive by hand), `pack`/`unpack` (also reads the Python era's JSON rows) |
 | `store.rs` | SQLite: `reads`, `rigs`, `attention`, `screens`, `blobs`, `nab_known`, `agent` |
-| `slots.rs` | the capture-slot rule and state words (copies of contracts, test-held) |
+| `slots.rs` | the capture-slot rule and state words, from the SDK's contracts (sdk-v2.2) |
 
 Ported from WEB.OsApi's `capture_recorder.py`, `capture_reader.py`, `capture_round_robin.py`,
 `capture_trace.py` (ROAD-3532) behaviour for behaviour; the tests came with it (`cargo test`).

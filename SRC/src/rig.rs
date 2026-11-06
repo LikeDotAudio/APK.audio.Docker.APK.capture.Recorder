@@ -4,9 +4,9 @@
 //!
 //! STORED as `contracts/proto/capture_rig.proto` `RigSnapshot`, zlib-compressed.
 //! The structs below are that file by hand (prost derive, no protoc at build
-//! time); `the_schema_copy_is_the_contracts_file` holds SRC/contracts/ equal to
-//! the checkout's contracts/proto, and `fields_are_numbered_as_the_schema_says`
-//! holds these tags to it.
+//! time); `fields_are_numbered_as_the_schema_says` holds these tags to the schema
+//! the SDK ships (`capture_rule::RIG_SCHEMA`), and the shared vectors
+//! (`RIG_VECTORS`) hold the bytes.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -212,7 +212,7 @@ mod tests {
     /// The tags here are the schema's. A renumbering on either side fails this.
     #[test]
     fn fields_are_numbered_as_the_schema_says() {
-        let proto = include_str!("../contracts/capture_rig.proto");
+        let proto = apkaudio_contracts::capture_rule::RIG_SCHEMA;
         for (message, fields) in [
             ("Leaf", &[("name", 1), ("value", 2), ("unit", 3), ("command", 4), ("kind", 5), ("number", 6)][..]),
             ("RigSnapshot", &[("device", 1), ("ts", 2), ("readings", 3), ("leaves", 4)][..]),
@@ -225,16 +225,6 @@ mod tests {
         assert!(proto.contains("TEXT = 0;") && proto.contains("SCALAR = 1;"));
     }
 
-    /// SRC/contracts/capture_rig.proto is a copy so `docker build` needs only SRC/;
-    /// in a checkout it must be the contracts file itself.
-    #[test]
-    fn the_schema_copy_is_the_contracts_file() {
-        let here = env!("CARGO_MANIFEST_DIR");
-        let root = std::path::Path::new(here).join("../../../../contracts/proto/capture_rig.proto");
-        if let Ok(theirs) = std::fs::read_to_string(&root) {
-            assert_eq!(theirs, include_str!("../contracts/capture_rig.proto"), "re-copy contracts/proto/capture_rig.proto into SRC/contracts/");
-        }
-    }
 }
 
 /// The shared vectors (contracts/vectors/capture_rig.json): this encoder's bytes
@@ -245,9 +235,7 @@ mod vectors {
 
     #[test]
     fn the_snapshot_bytes_are_the_contracts_vectors() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../contracts/vectors/capture_rig.json");
-        let Ok(text) = std::fs::read_to_string(&path) else { return };
-        let doc: Value = serde_json::from_str(&text).unwrap();
+        let doc: Value = serde_json::from_str(apkaudio_contracts::capture_rule::RIG_VECTORS).unwrap();
         for case in doc["cases"].as_array().unwrap() {
             let mut rig = Rig::new();
             for l in case["leaves"].as_array().unwrap() {

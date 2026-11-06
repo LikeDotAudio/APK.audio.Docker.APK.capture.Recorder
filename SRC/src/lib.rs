@@ -11,7 +11,7 @@
 //!   topic.rs      which device a topic belongs to; where commands and slots go
 //!   rig.rs        a rig, and its stored form: contracts/proto/capture_rig.proto, zlib'd
 //!   store.rs      the SQLite file (the tables OsApi reads)
-//!   slots.rs      the contracts' capture-slot rule and state vocabulary (copies, test-held)
+//!   slots.rs      the contracts' capture-slot rule and state vocabulary, from the SDK tag
 //!   library.rs    the instrument library — every command comes from a model's file
 //!   recorder.rs   the recorder itself: reads, rigs, attention, screens, slots
 //!   askers/       NAB ALL, READ ALWAYS, ROUND ROBIN, traces, screens

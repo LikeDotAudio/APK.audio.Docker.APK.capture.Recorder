@@ -17,6 +17,11 @@
 //!
 //! WHICH SCOPES: the model's library file declares a waveform data query and a
 //! preamble query, and a channel count. `trace_devices`: `<device>=off`.
+//!
+//! AND EVERY SWEPT BOX (ROAD-3543): a spectrum analyser or VNA whose library
+//! declares a trace-data query and its frequency span gets the same
+//! `Trace/<source>` leaf from `sweep.rs`, asked the same way — one exchange in
+//! flight, behind the same busy gate, filled into the same Rig slot.
 //! The transfer settings are the only thing it sets; they choose what the next
 //! transfer sends, not what the scope acquires or shows.
 
@@ -31,6 +36,10 @@ use super::{backoff, rooted, Busy};
 use crate::config::Settings;
 use crate::library::{text, truthy, verb, Library};
 use crate::recorder::{cut, echoed, field, split_answers, Recorder};
+
+#[path = "sweep.rs"]
+mod sweep;
+use sweep::{span_of, sweep_commands, sweep_doc, Sweep};
 
 const PREAMBLE_FIELDS: [&str; 10] = ["format", "type", "points", "count", "x_increment", "x_origin", "x_reference", "y_increment", "y_origin", "y_reference"];
 
@@ -99,6 +108,9 @@ struct Unit {
     in_row: u32,
     last: Option<f64>,
     why: Option<String>,
+    /// A swept box (sweep.rs) rather than a scope.
+    sweep: Option<Sweep>,
+    span: Option<(f64, f64)>,
 }
 
 struct Cfg {
@@ -136,9 +148,13 @@ impl Tracer {
         let off = self.overrides.get(device).map(|v| matches!(v.to_lowercase().as_str(), "off" | "none")).unwrap_or(false);
         let cmds = if off || !device.starts_with("visa/") { None } else { trace_commands(&lib.endpoints(device)) };
         let n = lib.channels(device);
-        match cmds {
-            Some((data, pre)) if n > 0 => {
+        let swept = if off || !device.starts_with("visa/") { None } else { sweep_commands(&lib.endpoints(device)) };
+        match (cmds, swept) {
+            (Some((data, pre)), _) if n > 0 => {
                 self.units.insert(device.to_string(), Unit { data, pre, channels: n, next: now, ..Default::default() });
+            }
+            (_, Some(sweep)) => {
+                self.units.insert(device.to_string(), Unit { sweep: Some(sweep), next: now, ..Default::default() });
             }
             _ => {
                 self.none.insert(device.to_string());
@@ -161,8 +177,18 @@ impl Tracer {
                     u.next = now + 1.0; // the golden rule: after the exchange another asker has in flight
                     continue;
                 }
-                let show = (1..=u.channels).map(|i| format!(":CHAN{i}:DISP?")).collect::<Vec<_>>().join(";");
-                u.steps = VecDeque::from([("shown".to_string(), show)]);
+                u.steps = match &u.sweep {
+                    Some(sw) => {
+                        u.span = None;
+                        let mut steps: VecDeque<(String, String)> = sw.span.iter().map(|q| ("span".to_string(), q.clone())).collect();
+                        steps.push_back(("sweep".to_string(), sw.data.clone()));
+                        steps
+                    }
+                    None => {
+                        let show = (1..=u.channels).map(|i| format!(":CHAN{i}:DISP?")).collect::<Vec<_>>().join(";");
+                        VecDeque::from([("shown".to_string(), show)])
+                    }
+                };
                 u.got.clear();
                 send(cfg, device, u, rec, now);
             }
@@ -222,7 +248,18 @@ fn answered(cfg: &Cfg, device: &str, u: &mut Unit, env: &Value, now: f64, rec: &
         return failed(cfg, u, now, &e);
     }
     let raw = env.get("raw").and_then(Value::as_str).unwrap_or("").to_string();
-    if kind == "shown" {
+    if kind == "span" {
+        u.span = span_of(&split_answers(&raw));
+        if u.span.is_none() {
+            return failed(cfg, u, now, "the frequency span did not answer two numbers");
+        }
+    } else if kind == "sweep" {
+        if let Some(sw) = &u.sweep {
+            if let Some(doc) = sweep_doc(sw, &raw, u.span) {
+                u.got.insert(format!("Trace/{}", sw.source), doc.to_string());
+            }
+        }
+    } else if kind == "shown" {
         for (i, v) in split_answers(&raw).iter().enumerate() {
             if matches!(v.trim(), "1" | "ON" | "+1") {
                 let src = format!("CHAN{}", i + 1);
@@ -300,6 +337,31 @@ mod tests {
         assert_eq!(doc["preamble"]["points"], json!(3));
         assert!((doc["start"].as_f64().unwrap() + 5e-4).abs() < 1e-12);
         assert_eq!(t.units[DEV].traces, 1);
+    }
+
+    #[test]
+    fn a_vna_asks_its_span_then_its_data_and_fills_one_trace_leaf() {
+        const VNA: &str = "visa/VNA/E5071C/Dev9";
+        let lib = fixture(&[("VNA", "E5071C", json!({"endpoints": {
+            "get": {"Read_S_Parameter_Data": {"scpi": ":CALCulate:DATA? FDATA"}},
+            "nab": {"Read_Frequency_Range": {"scpi": ":SENSe:FREQuency:STARt?;:SENSe:FREQuency:STOP?"}}
+        }}))]);
+        let mut rec = recorder();
+        rec.ingest(0.0, VNA, "Reading/x", b"1", false);
+        let mut t = Tracer::new(&Settings::defaults());
+        t.tick(&mut rec, &lib, &Busy::new(), 1.0);
+        assert_eq!(last_write(&rec), ":SENSe:FREQuency:STARt?;:SENSe:FREQuency:STOP?");
+        let mut claim = |env: Value, now: f64| t.claims(VNA, env.to_string().as_bytes(), now, &mut rec);
+        assert!(claim(json!({"command": ":SENSe:FREQuency:STARt?;:SENSe:FREQuency:STOP?", "raw": "+3.0E+05;+8.5E+09"}), 1.1));
+        assert!(claim(json!({"command": ":CALCulate:DATA? FDATA", "raw": "-1.0,0,-3.0,0,-2.0,0"}), 1.2));
+        let LeafValue::Text(doc) = &rec.rigs[VNA]["Trace/FDATA"] else { panic!() };
+        let doc: Value = serde_json::from_str(doc).unwrap();
+        assert_eq!(doc["points"], json!([255, 0, 128]));
+        assert_eq!((doc["start"].as_f64().unwrap(), doc["stop"].as_f64().unwrap()), (3.0e5, 8.5e9));
+        assert_eq!(t.units[VNA].traces, 1);
+        // the golden rule holds for a swept box too: busy waits, one exchange at a time
+        t.tick(&mut rec, &lib, &[VNA.to_string()].into(), 100.0);
+        assert!(t.inflight().next().is_none());
     }
 
     #[test]

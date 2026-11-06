@@ -1,0 +1,66 @@
+# CAPTURE.Recorder — the bench's DATA recorder (ROAD-3532), one container.
+#     docker compose -f 'PODS/POD.THICK/CAPTURE.Recorder/Docker/docker-compose.yml' up -d --build
+#     PODS/POD.manager/MANAGER.Docktor/K8/up-stack.sh CAPTURE.Recorder
+# Normally started WITH the portal broker, which includes this file:
+#     docker compose -f 'PODS/POD.databus/DATABUS.Broker.MQTT/Docker/docker-compose.portal-broker.yml' up -d
+# PATHS: the build context is this stack's own SRC/ (`../SRC`); relative paths
+# resolve against THIS file's directory, so the library is `../../INSTRUMENTS`.
+#
+# ITS OWN CONTAINER, NOT A THREAD IN WEB.OsApi. The recorder used to start inside
+# the OS API, so every OS or INSTRUMENTS rebuild of that image stopped the
+# recording, and a slow HTTP handler stalled it. OsApi now only READS the file
+# this writes (SRC/capture_store.py there).
+#
+# NO PORTS. It speaks only to the broker: it subscribes to
+# System/Protocols/+/Device/#, writes the askers' queries to …/visa/Device/…/Write,
+# and fills System/Captures/{Rig,Attention,Qualified,Setup}/<device> (retained).
+
+# ONE PROJECT WITH THE REST (`apk-audio`): `broker` is the portal broker on
+# the shared `apk-audio_default` network.
+name: apk-audio
+
+services:
+  capture-recorder:
+    build:
+      context: "../SRC"
+      dockerfile: "../Docker/Dockerfile"   # relative to the context
+    image: capture-recorder:local
+    container_name: Agent-CAPTURE_RECORDER
+    restart: unless-stopped
+    # PID 1 that reaps and forwards SIGTERM: the agent has no handler of its own,
+    # and SQLite's WAL makes an interrupted write safe to stop on.
+    init: true
+    labels:
+      audio.apk.purpose: "The bench's data recorder: every reading, NAB ALL settings snapshot, trace and screen, per device"
+      audio.apk.purpose.what: "apkaudio-capture-recorder: subscribes to System/Protocols/+/Device/#, asks every VISA unit its settings (NAB ALL), readings (READ ALWAYS), front-panel functions (ROUND ROBIN) and scope traces, one exchange per unit at a time, and keeps rigs as protobuf snapshots in captures.sqlite."
+      audio.apk.purpose.why: "WEB.OsApi's /api/os/captures* and the Recording page read its file. In its own container so an OS rebuild no longer stops the recording."
+    # NO `depends_on: broker` (the broker is declared in the portal-broker file;
+    # compose refuses a dependency on a service a file does not define). The
+    # runner's session retries, paced, until a broker answers.
+    environment:
+      - APK_MQTT_HOST=broker
+      - APK_MQTT_PORT=1883
+      # The identity every bench session uses (contracts broker_auth: both set
+      # or anonymous). Pass-through; unset is anonymous.
+      - APK_MQTT_USERNAME
+      - APK_MQTT_PASSWORD
+    volumes:
+      # The recorder's SQLite — the SAME volume and file WEB.OsApi's recorder
+      # wrote, so the bench keeps its history. OsApi mounts it too, to read it
+      # and to keep its own files beside it (setups, red flags, certificates).
+      - type: volume
+        source: captures
+        target: /data/captures
+      # Every command asked comes from a model's library file. Read-only.
+      - type: bind
+        source: "../../INSTRUMENTS"
+        target: /library
+        read_only: true
+        bind:
+          create_host_path: false
+    tmpfs:
+      - /tmp
+
+volumes:
+  captures:
+    name: apkaudio_os-captures

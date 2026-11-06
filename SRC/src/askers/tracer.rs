@@ -1,0 +1,313 @@
+// Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
+// MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
+//! A scope's traces kept as the data to redraw them, not as a picture.
+//!
+//! The owner (2026-11-04): "the BMP extract from the scopes is a little much. I
+//! would rather the data to recreate it to be kept". So for every scope that
+//! records, every `trace_every_s`, for each channel it DISPLAYS
+//! (`:CHAN<n>:DISP?`, n up to the model's `channels`):
+//!
+//!   1. `:WAV:SOUR CHAN<n>;:WAV:FORM BYTE;:WAV:POIN <trace_points>;<preamble query>`
+//!   2. `<data query>` — the points, one byte each (a definite-length block),
+//!
+//! and the rig gets ONE leaf per channel, `Trace/CHAN<n>`: the points and the
+//! preamble (start, stop, x/y increment, origin, reference) — volts =
+//! (p - y_reference) * y_increment + y_origin. About 3 KB for 1000 points
+//! against ~300 KB for a BMP.
+//!
+//! WHICH SCOPES: the model's library file declares a waveform data query and a
+//! preamble query, and a channel count. `trace_devices`: `<device>=off`.
+//! The transfer settings are the only thing it sets; they choose what the next
+//! transfer sends, not what the scope acquires or shows.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::OnceLock;
+
+use base64::Engine;
+use regex::Regex;
+use serde_json::{json, Map, Value};
+
+use super::{backoff, rooted, Busy};
+use crate::config::Settings;
+use crate::library::{text, truthy, verb, Library};
+use crate::recorder::{cut, echoed, field, split_answers, Recorder};
+
+const PREAMBLE_FIELDS: [&str; 10] = ["format", "type", "points", "count", "x_increment", "x_origin", "x_reference", "y_increment", "y_origin", "y_reference"];
+
+/// (data query, preamble query) a model's library file declares, or None.
+pub fn trace_commands(endpoints: &Value) -> Option<(String, String)> {
+    static DATA: OnceLock<Regex> = OnceLock::new();
+    static PRE: OnceLock<Regex> = OnceLock::new();
+    let data_re = DATA.get_or_init(|| Regex::new(r"(?i)^:?WAV(eform)?:DATA\?$").unwrap());
+    let pre_re = PRE.get_or_init(|| Regex::new(r"(?i)^:?WAV(eform)?:PRE(amble)?\?$").unwrap());
+    let (mut data, mut pre) = (None, None);
+    for v in ["get", "nab"] {
+        for (_n, ep) in verb(endpoints, v) {
+            let q = text(ep, "scpi").trim().to_string();
+            if truthy(ep.get("args")) {
+                continue;
+            }
+            if data.is_none() && data_re.is_match(&q) {
+                data = Some(rooted(&q));
+            }
+            if pre.is_none() && pre_re.is_match(&q) {
+                pre = Some(rooted(&q));
+            }
+        }
+    }
+    Some((data?, pre?))
+}
+
+/// The ten preamble fields by name, numbers as numbers.
+pub fn preamble(raw: &str) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (name, t) in PREAMBLE_FIELDS.iter().zip(raw.trim().split(',')) {
+        let v = match t.trim().parse::<f64>() {
+            Ok(f) if f.fract() == 0.0 && ["format", "type", "points", "count"].contains(name) && f.is_finite() => json!(f as i64),
+            Ok(f) => json!(f),
+            Err(_) => json!(t.trim()),
+        };
+        out.insert(name.to_string(), v);
+    }
+    out
+}
+
+/// The Trace/<source> leaf: the points and everything needed to redraw them.
+pub fn trace_doc(source: &str, pre: &Map<String, Value>, data: &[u8]) -> Value {
+    let num = |k: &str| pre.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+    let (xinc, xorg, xref) = (num("x_increment"), num("x_origin"), num("x_reference"));
+    let start = xorg + (0.0 - xref) * xinc;
+    let stop = start + (data.len().max(1) - 1) as f64 * xinc;
+    json!({"source": source, "points": data, "start": start, "stop": stop, "x_increment": xinc,
+           "y_increment": pre.get("y_increment"), "y_origin": pre.get("y_origin"), "y_reference": pre.get("y_reference"),
+           "preamble": pre})
+}
+
+#[derive(Debug, Default)]
+struct Unit {
+    data: String,
+    pre: String,
+    channels: usize,
+    steps: VecDeque<(String, String)>,
+    got: BTreeMap<String, String>,
+    inflight: Option<(String, String)>,
+    sent: f64,
+    next: f64,
+    pending: Option<(String, Map<String, Value>)>,
+    traces: u64,
+    failures: u64,
+    in_row: u32,
+    last: Option<f64>,
+    why: Option<String>,
+}
+
+struct Cfg {
+    every: f64,
+    timeout: f64,
+    points: usize,
+    max_backoff: f64,
+}
+
+pub struct Tracer {
+    cfg: Cfg,
+    overrides: BTreeMap<String, String>,
+    units: BTreeMap<String, Unit>,
+    none: BTreeSet<String>,
+}
+
+impl Tracer {
+    pub fn new(s: &Settings) -> Self {
+        Tracer {
+            cfg: Cfg { every: s.trace_every_s, timeout: s.trace_timeout_s, points: s.trace_points, max_backoff: s.nab_max_backoff_s },
+            overrides: s.trace_devices.clone(),
+            units: BTreeMap::new(),
+            none: BTreeSet::new(),
+        }
+    }
+
+    pub fn inflight(&self) -> impl Iterator<Item = &String> {
+        self.units.iter().filter(|(_, u)| u.inflight.is_some()).map(|(d, _)| d)
+    }
+
+    fn consider(&mut self, device: &str, now: f64, lib: &Library) {
+        if self.units.contains_key(device) || self.none.contains(device) {
+            return;
+        }
+        let off = self.overrides.get(device).map(|v| matches!(v.to_lowercase().as_str(), "off" | "none")).unwrap_or(false);
+        let cmds = if off || !device.starts_with("visa/") { None } else { trace_commands(&lib.endpoints(device)) };
+        let n = lib.channels(device);
+        match cmds {
+            Some((data, pre)) if n > 0 => {
+                self.units.insert(device.to_string(), Unit { data, pre, channels: n, next: now, ..Default::default() });
+            }
+            _ => {
+                self.none.insert(device.to_string());
+            }
+        }
+    }
+
+    pub fn tick(&mut self, rec: &mut Recorder, lib: &Library, busy: &Busy, now: f64) {
+        let recording: Vec<String> = rec.has_readings.iter().cloned().collect();
+        for device in recording {
+            self.consider(&device, now, lib);
+        }
+        let cfg = &self.cfg;
+        for (device, u) in self.units.iter_mut() {
+            if u.inflight.is_some() && now - u.sent > cfg.timeout {
+                failed(cfg, u, now, "no reply");
+            }
+            if u.inflight.is_none() && now >= u.next {
+                if busy.contains(device) {
+                    u.next = now + 1.0; // the golden rule: after the exchange another asker has in flight
+                    continue;
+                }
+                let show = (1..=u.channels).map(|i| format!(":CHAN{i}:DISP?")).collect::<Vec<_>>().join(";");
+                u.steps = VecDeque::from([("shown".to_string(), show)]);
+                u.got.clear();
+                send(cfg, device, u, rec, now);
+            }
+        }
+    }
+
+    /// True when this /Reply payload answers this unit's trace exchange (it is then handled here).
+    pub fn claims(&mut self, device: &str, payload: &[u8], now: f64, rec: &mut Recorder) -> bool {
+        let cfg = &self.cfg;
+        let Some(u) = self.units.get_mut(device) else { return false };
+        let Some((_, cmd)) = &u.inflight else { return false };
+        let Ok(env) = serde_json::from_slice::<Value>(payload) else { return false };
+        if !env.is_object() || echoed(&env) != *cmd {
+            return false;
+        }
+        answered(cfg, device, u, &env, now, rec);
+        true
+    }
+
+    pub fn status(&self) -> Value {
+        Value::Object(
+            self.units
+                .iter()
+                .map(|(d, u)| {
+                    let every = if u.in_row == 0 { self.cfg.every } else { backoff(self.cfg.every, u.in_row, self.cfg.max_backoff) };
+                    (d.clone(), json!({"every_s": every, "traces": u.traces, "failures": u.failures, "last": u.last, "why": u.why, "channels": u.channels}))
+                })
+                .collect(),
+        )
+    }
+}
+
+fn send(cfg: &Cfg, device: &str, u: &mut Unit, rec: &mut Recorder, now: f64) {
+    if u.steps.is_empty() || !rec.online {
+        u.next = now + cfg.every;
+        return;
+    }
+    let (kind, command) = u.steps.pop_front().unwrap();
+    rec.write(device, &command);
+    u.inflight = Some((kind, command));
+    u.sent = now;
+}
+
+fn failed(cfg: &Cfg, u: &mut Unit, now: f64, why: &str) {
+    u.inflight = None;
+    u.steps.clear();
+    u.pending = None;
+    u.failures += 1;
+    u.in_row += 1;
+    u.why = Some(cut(why, 200));
+    u.next = now + backoff(cfg.every, u.in_row, cfg.max_backoff);
+}
+
+fn answered(cfg: &Cfg, device: &str, u: &mut Unit, env: &Value, now: f64, rec: &mut Recorder) {
+    let Some((kind, _)) = u.inflight.take() else { return };
+    if let Some(e) = field(env, "error") {
+        return failed(cfg, u, now, &e);
+    }
+    let raw = env.get("raw").and_then(Value::as_str).unwrap_or("").to_string();
+    if kind == "shown" {
+        for (i, v) in split_answers(&raw).iter().enumerate() {
+            if matches!(v.trim(), "1" | "ON" | "+1") {
+                let src = format!("CHAN{}", i + 1);
+                u.steps.push_back((format!("pre:{src}"), format!(":WAV:SOUR {src};:WAV:FORM BYTE;:WAV:POIN {};{}", cfg.points, u.pre)));
+                u.steps.push_back((format!("data:{src}"), u.data.clone()));
+            }
+        }
+    } else if let Some(src) = kind.strip_prefix("pre:") {
+        u.pending = Some((src.to_string(), preamble(&raw)));
+    } else if let Some(src) = kind.strip_prefix("data:") {
+        let b64 = env.get("block").and_then(|b| b.get("base64")).and_then(Value::as_str).unwrap_or("");
+        let clean: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+        let data = base64::engine::general_purpose::STANDARD.decode(clean.as_bytes()).unwrap_or_default();
+        if let Some((psrc, pre)) = &u.pending {
+            if !data.is_empty() && psrc == src {
+                u.got.insert(format!("Trace/{src}"), trace_doc(src, pre, &data).to_string());
+            }
+        }
+        u.pending = None;
+    }
+    if !u.steps.is_empty() {
+        return send(cfg, device, u, rec, now);
+    }
+    u.in_row = 0;
+    u.why = None;
+    let got = std::mem::take(&mut u.got);
+    rec.traced(device, &got, now);
+    if !got.is_empty() {
+        u.traces += 1;
+        u.last = Some(now);
+    }
+    u.next = now + cfg.every;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::fixture;
+    use crate::recorder::tests::recorder;
+    use crate::rig::LeafValue;
+
+    const DEV: &str = "visa/Oscilloscope/54641D/Dev7";
+
+    fn lib() -> Library {
+        fixture(&[("Oscilloscope", "54641D", json!({"channels": 2, "endpoints": {"get": {
+            "Get_Data": {"scpi": "WAVeform:DATA?"}, "Get_Pre": {"scpi": ":WAV:PRE?"}
+        }}}))])
+    }
+
+    fn feed(t: &mut Tracer, rec: &mut Recorder, env: Value, now: f64) -> bool {
+        t.claims(DEV, env.to_string().as_bytes(), now, rec)
+    }
+
+    fn last_write(rec: &Recorder) -> String {
+        String::from_utf8(rec.out.iter().rev().find(|o| o.topic.ends_with("/Write")).unwrap().payload.clone()).unwrap()
+    }
+
+    #[test]
+    fn a_shown_channel_becomes_one_trace_leaf_with_its_preamble() {
+        let mut rec = recorder();
+        rec.ingest(0.0, DEV, "Reading/x", b"1", false);
+        let lib = lib();
+        let mut t = Tracer::new(&Settings::defaults());
+        t.tick(&mut rec, &lib, &Busy::new(), 1.0);
+        assert_eq!(last_write(&rec), ":CHAN1:DISP?;:CHAN2:DISP?");
+        assert!(feed(&mut t, &mut rec, json!({"command": ":CHAN1:DISP?;:CHAN2:DISP?", "raw": "1;0"}), 1.1));
+        assert_eq!(last_write(&rec), ":WAV:SOUR CHAN1;:WAV:FORM BYTE;:WAV:POIN 1000;:WAV:PRE?");
+        let pre = last_write(&rec);
+        feed(&mut t, &mut rec, json!({"command": pre, "raw": "0,0,3,1,1e-6,-5e-4,0,0.01,0,128"}), 1.2);
+        assert_eq!(last_write(&rec), ":WAVeform:DATA?");
+        feed(&mut t, &mut rec, json!({"command": ":WAVeform:DATA?", "block": {"base64": "AQID"}}), 1.3);
+        let LeafValue::Text(doc) = &rec.rigs[DEV]["Trace/CHAN1"] else { panic!() };
+        let doc: Value = serde_json::from_str(doc).unwrap();
+        assert_eq!(doc["points"], json!([1, 2, 3]));
+        assert_eq!(doc["preamble"]["points"], json!(3));
+        assert!((doc["start"].as_f64().unwrap() + 5e-4).abs() < 1e-12);
+        assert_eq!(t.units[DEV].traces, 1);
+    }
+
+    #[test]
+    fn a_scope_another_asker_holds_waits() {
+        let mut rec = recorder();
+        rec.ingest(0.0, DEV, "Reading/x", b"1", false);
+        let mut t = Tracer::new(&Settings::defaults());
+        t.tick(&mut rec, &lib(), &[DEV.to_string()].into(), 1.0);
+        assert!(t.inflight().next().is_none());
+    }
+}

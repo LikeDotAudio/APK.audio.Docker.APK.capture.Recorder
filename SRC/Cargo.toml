@@ -1,0 +1,28 @@
+[package]
+name = "apkaudio-capture-recorder"
+version = "1.0.0"
+edition = "2021"
+description = "The bench's DATA recorder: every read under System/Protocols/+/Device/#, NAB ALL, READ ALWAYS, ROUND ROBIN, traces and screens, kept per device in SQLite as protobuf rig snapshots (ROAD-3532)."
+
+# ITS OWN WORKSPACE, like CLOCK.Heartbeat: the empty table stops cargo walking
+# up into a tree of other crates, so `docker build` needs nothing but SRC/.
+[workspace]
+
+[dependencies]
+# From the SDK tag, like every plugin: the broker credentials and backoff
+# (contracts) and the one way an agent opens its session (runner's Session —
+# client id, max_packet, paced reconnects).
+apkaudio-contracts = { git = "https://github.com/LikeDotAudio/APK.plugin.SDK", tag = "sdk-v2.0" }
+apk-plugin-runner = { git = "https://github.com/LikeDotAudio/APK.plugin.SDK", tag = "sdk-v2.0" }
+rumqttc = "0.24"
+serde_json = { version = "1", features = ["preserve_order"] }
+# The rig snapshot (contracts/proto/capture_rig.proto). Derive only: the
+# structs are written by hand in src/rig.rs, so no protoc at build time.
+prost = "0.12"
+flate2 = "1"
+# Bundled SQLite: the image carries no libsqlite3, and the file format is
+# SQLite's own, so the OS reads it with Python's sqlite3 unchanged.
+rusqlite = { version = "0.31", features = ["bundled"] }
+base64 = "0.22"
+sha2 = "0.10"
+regex = "1"

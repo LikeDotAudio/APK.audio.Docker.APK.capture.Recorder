@@ -1,0 +1,79 @@
+# CAPTURE.Recorder
+
+**Wiki:** [Documentation/README.md](Documentation/README.md) — principles, architecture, delivery.
+
+The bench's **data recorder** (`apkaudio-capture-recorder`) as its own container:
+`Agent-CAPTURE_RECORDER`, image `capture-recorder:local`. It keeps every reading the bench
+makes, per device and timestamped, whether or not anybody has a panel open — and it asks
+every instrument on its own what it is set to and what it reads. It is **not** a logger of
+the application (owner, 2026-11-04): a NIC's counters, an NMOS label, a console going
+unresponsive are not measurements, and are not kept (`record_other = true` brings them back).
+
+Until ROAD-3532 this was a thread inside WEB.OsApi (`capture_recorder.py` and four siblings):
+every OS or INSTRUMENTS rebuild stopped the recording, and a slow HTTP handler stalled it.
+OsApi now only **reads** the file this writes (`WEB.OsApi/SRC/capture_store.py`), for
+`/api/os/captures*` and the OS Recording page.
+
+| | |
+|---|---|
+| **Recipe** | `Docker/Dockerfile`, `Docker/docker-compose.yml` |
+| **Source** | `SRC/` (this repository — https://github.com/LikeDotAudio/APK.audio.Docker.APK.capture.Recorder.git) — the `apkaudio-capture-recorder` crate, its own empty `[workspace]`, `apkaudio-contracts` + `apk-plugin-runner` from the APK.plugin.SDK git tag `sdk-v2.0` |
+| **Build context** | this stack's `SRC/` alone (`context: ../SRC`), trimmed by `SRC/.dockerignore`; `cargo build --release --locked` |
+| **Talks to** | the broker only (`broker:1883` on `apk-audio_default`; `APK_MQTT_USERNAME` / `APK_MQTT_PASSWORD` passed through) |
+| **Reads** | the instrument library, bind-mounted read-only at `/library` from `PODS/POD.THICK/INSTRUMENTS` — every command it sends comes from a model's own `<Model>.api.json` |
+| **Writes** | `/data/captures/captures.sqlite` on the volume `apkaudio_os-captures` — the same file and volume the Python recorder kept, so the bench's history carries over. Runs as `10001:999` (OsApi's `apkos`, the file's owner). No ports |
+| **Tunables** | `SRC/config.ini [captures]` (baked at `/app/config.ini`); `APKOS_CAPTURES_<KEY>` in the environment wins — the names the OsApi recorder read |
+
+Started with the portal broker (`POD.databus/DATABUS.Broker.MQTT/Docker/docker-compose.portal-broker.yml`
+`include:`s this file), or alone with `PODS/POD.manager/MANAGER.Docktor/K8/up-stack.sh CAPTURE.Recorder`.
+
+## What it does
+
+| Part | Source | What |
+|---|---|---|
+| Recorder | `src/recorder.rs` | `reads` (every live message of a recording device), `rigs` (the whole device at one moment, when it changed — a protobuf `RigSnapshot`), `attention` (a state leaf turning dead), `screens`/`blobs` (a picture in a `/Reply`, kept once by hash) |
+| NAB ALL | `src/askers/nabber.rs` | every safe setting query of a unit's model, learned alone once (`nab_known`), then one stacked query every `nab_every_s` → `Nab/<setting>` |
+| READ ALWAYS | `src/askers/reader.rs` | every declared readback stack (`returns.fields`), qualified alone per model first → `Reading/<endpoint>/<field>`; +550 sends the model's own go-remote |
+| ROUND ROBIN | `src/askers/round_robin.rs` | a DMM / LCR / supply cycled through every MEASure query → `Reading/RoundRobin/<FUNC>` (it switches the meter's function, on purpose) |
+| Traces | `src/askers/tracer.rs` | each shown scope channel as preamble + BYTE points → `Trace/CHAN<n>` |
+| Screens | `src/askers/shooter.rs` | screen dumps on a climbing ladder — off by default (`screens = false`) |
+| The gate | `src/bench.rs` | **one exchange in flight per unit across every asker** (the golden rule of GPIB) |
+
+## On the bus
+
+| Topic | Direction | Retained | Payload |
+|---|---|---|---|
+| `APK.audio/System/Protocols/+/Device/#` | in | both | everything the plugins say about their devices; `…/Reply` answers its askers |
+| `APK.audio/System/Protocols/visa/Device/<Family>/<Model>/<Dev>/Write` | out | no | one SCPI query (or stack) at a time per unit |
+| `APK.audio/System/Captures/Rig/<device>` | out | yes | `{device, ts, rig: {leaf: text}}` for a device with readings, when its rig changed |
+| `APK.audio/System/Captures/Attention/<device>` | out | yes | `{device, leaf, word, was, ts}` |
+| `APK.audio/System/Captures/Qualified/<device>` | out | yes | `{device, ts, winners, losers}` from `nab_known` |
+| `APK.audio/System/Captures/Setup/<device>` | out | yes | a person's setup (OsApi's `setups.sqlite`), restated on every reconnect |
+| `APK.audio/System/Agents/capture-recorder` | out | yes | the contract's `AgentHeartbeat`; last will `offline` |
+
+Every capture slot is checked against the contracts' rule first (`src/slots.rs`, a test-held
+copy of `contracts/src/capture-rule.ts`'s `captureSlots`). The session is the plugin runner's,
+with `max_packet` raised to 8 MiB (`APK_RECORDER_MAX_PACKET`) and the subscription renewed on
+every ConnAck.
+
+## The file
+
+Tables `reads`, `rigs`, `attention`, `screens`, `blobs`, `nab_known` as they always were, and
+`agent` — this agent's status (every asker's per-unit state) every `status_every_s`, which
+OsApi shows as `recorder` at `/api/os/captures`. `rigs.state` is
+[`contracts/proto/capture_rig.proto`](../../../contracts/proto/capture_rig.proto) `RigSnapshot`,
+zlib-compressed (`SRC/contracts/capture_rig.proto` is a copy `cargo test` holds equal):
+
+```bash
+python3 -c "import sqlite3,zlib,sys; sys.stdout.buffer.write(zlib.decompress(sqlite3.connect('captures.sqlite').execute('SELECT state FROM rigs ORDER BY ts DESC LIMIT 1').fetchone()[0]))" \
+  | protoc --proto_path=contracts/proto --decode=apkaudio.capture.RigSnapshot capture_rig.proto
+```
+
+## Run and test
+
+```bash
+cd SRC
+cargo test --locked        # THE check: recorder, every asker, the gate, the schema and vector copies
+cargo run                  # against a broker on 127.0.0.1:1883 (APK_MQTT_HOST / APK_MQTT_PORT), the checkout's INSTRUMENTS
+docker build -f ../Docker/Dockerfile .   # the image, from SRC/ alone
+```

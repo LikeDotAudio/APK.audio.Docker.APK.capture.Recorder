@@ -44,7 +44,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 [[package]]
 name = "apk-plugin-runner"
 version = "2.0.0"
-source = "git+https://github.com/LikeDotAudio/APK.plugin.SDK?tag=sdk-v2.0#8eb38577c7394bc9a0cb1e56afb45ed5b00b1658"
+source = "git+https://github.com/LikeDotAudio/APK.plugin.SDK?tag=sdk-v2.2#6d117bb6f578483a93d820e367ea4471d14849b2"
 dependencies = [
  "apkaudio-contracts",
  "libc",
@@ -70,8 +70,8 @@ dependencies = [
 
 [[package]]
 name = "apkaudio-contracts"
-version = "2.0.0"
-source = "git+https://github.com/LikeDotAudio/APK.plugin.SDK?tag=sdk-v2.0#8eb38577c7394bc9a0cb1e56afb45ed5b00b1658"
+version = "2.2.0"
+source = "git+https://github.com/LikeDotAudio/APK.plugin.SDK?tag=sdk-v2.2#6d117bb6f578483a93d820e367ea4471d14849b2"
 dependencies = [
  "regress",
  "serde",

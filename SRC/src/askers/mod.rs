@@ -17,6 +17,7 @@ use std::sync::OnceLock;
 
 pub mod nabber;
 pub mod reader;
+pub mod relay;
 pub mod round_robin;
 pub mod shooter;
 pub mod tracer;

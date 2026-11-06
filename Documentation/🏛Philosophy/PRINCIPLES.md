@@ -8,7 +8,7 @@ The rules the data recorder keeps, each with the code that keeps it (in `SRC/src
 |---|---|---|
 | **A data recorder, not an application log.** Only devices that report data are kept (`Reading/…`, a picture, what its askers read); `record_other = true` brings the rest back. | `Recorder::records`, `Recorder::ingest` | — |
 | **Its own lifetime.** A recording does not stop because the OS API was rebuilt: its own container, its own stack, on the broker only. | `Docker/docker-compose.yml`; WEB.OsApi `capture_store.py` only reads | — |
-| **One exchange in flight per unit, across every asker** (the golden rule of GPIB). | `bench.rs` `Bench::busy`, handed to every asker's `tick`; `one_exchange_in_flight_per_unit_across_every_asker` | WEB.OsApi's tone stepper and ALL OFF still write to units outside this gate (roadmap) |
+| **One exchange in flight per unit, across every asker** (the golden rule of GPIB). | `bench.rs` `Bench::busy`, handed to every asker's `tick`; `one_exchange_in_flight_per_unit_across_every_asker` | the tone stepper and ALL OFF come through the relay (`askers/relay.rs`); the certificate runner, the instrument page and the browser's panels still write directly (roadmap) |
 | **Nothing stacked blind.** Every query is learned alone first; a loser is an SCPI command error only (-1xx), and is never asked again. | `askers::is_loser`, `nabber::plan`, `reader::plan`, `nab_known` in `store.rs` | — |
 | **Unreachable rules nothing out.** A silence or a bounce backs off, doubling; a bounced unit waits the longest at once. | `askers::backoff`, `reader::failed` | — |
 | **No device lists.** Every command comes from the model's own library file; tunables in `config.ini`. | `library.rs`, `config.rs` | — |

@@ -154,6 +154,9 @@ pub struct Settings {
     pub trace_points: usize,
     pub trace_timeout_s: f64,
     pub trace_devices: BTreeMap<String, String>,
+    // the relay (ROAD-3553): other programs' writes behind the same gate
+    pub relay_ttl_s: f64,
+    pub relay_timeout_s: f64,
     // the agent's own
     pub status_every_s: f64,
     pub setups_file: String,
@@ -203,6 +206,8 @@ impl Settings {
             trace_points: src.n("trace_points", 1000),
             trace_timeout_s: src.f("trace_timeout_s", 30.0),
             trace_devices: src.pairs("trace_devices"),
+            relay_ttl_s: src.f("relay_ttl_s", 5.0),
+            relay_timeout_s: src.f("relay_timeout_s", 10.0),
             status_every_s: src.f("status_every_s", 10.0),
             setups_file: src.get("setups_file", "setups.sqlite"),
         }

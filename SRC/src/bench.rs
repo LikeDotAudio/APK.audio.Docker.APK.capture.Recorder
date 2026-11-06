@@ -10,10 +10,10 @@ use std::collections::BTreeSet;
 
 use serde_json::{json, Value};
 
-use crate::askers::{nabber::Nabber, reader::Reader, round_robin::RoundRobin, shooter::Shooter, tracer::Tracer, Busy};
+use crate::askers::{nabber::Nabber, reader::Reader, relay::Relay, round_robin::RoundRobin, shooter::Shooter, tracer::Tracer, Busy};
 use crate::library::Library;
 use crate::recorder::Recorder;
-use crate::topic::{split_topic, SOURCE_FILTER};
+use crate::topic::{split_topic, RELAY_TOPIC, SOURCE_FILTER};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Who {
@@ -22,6 +22,7 @@ enum Who {
     Read,
     Round,
     Trace,
+    Relay,
 }
 
 pub struct Bench {
@@ -32,6 +33,8 @@ pub struct Bench {
     pub reader: Option<Reader>,
     pub rounder: Option<RoundRobin>,
     pub tracer: Option<Tracer>,
+    /// Other programs' writes, behind the same gate (always on).
+    pub relay: Relay,
     pub started: f64,
 }
 
@@ -45,6 +48,7 @@ impl Bench {
             reader: s.read_all.then(|| Reader::new(&s)),
             rounder: s.round_robin.then(|| RoundRobin::new(&s)),
             tracer: s.traces.then(|| Tracer::new(&s)),
+            relay: Relay::new(&s),
             rec,
             lib,
             started: now,
@@ -69,12 +73,40 @@ impl Bench {
         if me != Who::Trace {
             out.extend(self.tracer.iter().flat_map(|a| a.inflight()).cloned());
         }
+        if me != Who::Relay {
+            out.extend(self.relay.inflight().cloned());
+        }
         out
     }
 
     /// One message off the bus.
     pub fn feed(&mut self, topic: &str, payload: &[u8], retained: bool, now: f64) {
+        if topic == RELAY_TOPIC {
+            if !retained {
+                if let Some(device) = self.relay.request(payload, now) {
+                    let busy = self.busy(Who::Relay);
+                    self.relay.pump(&device, &mut self.rec, &busy, now); // at once, when the unit is free
+                }
+            }
+            return;
+        }
         let Some((device, leaf)) = split_topic(topic) else { return };
+        let is_reply = leaf == "Reply" && !payload.is_empty() && !retained;
+        if is_reply {
+            if let Ok(env) = serde_json::from_slice::<Value>(payload) {
+                self.relay.reply(&device, &env); // watched, not taken: whoever asked hears it too
+            }
+        }
+        self.feed_device(&device, &leaf, payload, retained, now);
+        if is_reply {
+            // an exchange ended on this unit: the relay's next request may go now
+            let busy = self.busy(Who::Relay);
+            self.relay.pump(&device, &mut self.rec, &busy, now);
+        }
+    }
+
+    fn feed_device(&mut self, device: &str, leaf: &str, payload: &[u8], retained: bool, now: f64) {
+        let (device, leaf) = (device.to_string(), leaf.to_string());
         let mut payload = payload.to_vec();
         let mut reply = None;
         if leaf == "Reply" && !payload.is_empty() && !retained {
@@ -114,6 +146,9 @@ impl Bench {
 
     /// Every asker, once a second.
     pub fn tick(&mut self, now: f64) {
+        // a person's or another program's write first, ahead of the recorder's next round
+        let busy = self.busy(Who::Relay);
+        self.relay.tick(&mut self.rec, &busy, now);
         let busy = self.busy(Who::Shoot);
         if let Some(a) = &mut self.shooter {
             a.tick(&mut self.rec, &self.lib, &busy, now);
@@ -146,6 +181,7 @@ impl Bench {
             "reading": self.reader.as_ref().map(Reader::status),
             "round_robin": self.rounder.as_ref().map(RoundRobin::status),
             "traces": self.tracer.as_ref().map(Tracer::status),
+            "relay": self.relay.status(),
             "database": self.rec.store.as_ref().map(|st| st.path.clone()),
             "library": self.lib.root.as_ref().map(|p| p.display().to_string()),
             "note": self.rec.note,
@@ -224,5 +260,54 @@ mod tests {
         let doc: String = b.rec.store.as_ref().unwrap().db.query_row("SELECT doc FROM agent WHERE name='recorder'", [], |r| r.get(0)).unwrap();
         let doc: Value = serde_json::from_str(&doc).unwrap();
         assert_eq!(doc["nabs"][DEV]["good"], 1);
+    }
+
+    fn reply(b: &mut Bench, command: &str, now: f64) {
+        b.feed(&format!("{PROTOCOLS_ROOT}/visa/Device/DMM/34401A/Dev7/Reply"), json!({"command": command, "raw": "1"}).to_string().as_bytes(), false, now);
+    }
+
+    fn relay(b: &mut Bench, command: &str, ttl: f64, now: f64) {
+        b.feed(crate::topic::RELAY_TOPIC, json!({"device": DEV, "command": command, "by": "tone-stepper", "ttl_s": ttl}).to_string().as_bytes(), false, now);
+    }
+
+    /// ROAD-3553: another program's write (the tone stepper's catch-up) and the
+    /// recorder's own askers never have two exchanges in flight on one unit.
+    #[test]
+    fn a_relayed_write_and_the_askers_never_overlap_on_one_unit() {
+        let mut b = bench();
+        b.feed(&format!("{PROTOCOLS_ROOT}/visa/Device/DMM/34401A/Dev7/status"), b"online", false, 0.5);
+        b.tick(1.0);
+        assert_eq!(writes(&b).len(), 1, "NAB ALL holds the unit");
+        let first = writes(&b)[0].clone();
+        relay(&mut b, ":READ?", 5.0, 1.1);
+        assert_eq!(writes(&b).len(), 1, "the relayed write waits behind it");
+        reply(&mut b, &first, 1.2);
+        assert_eq!(writes(&b).last().unwrap(), ":READ?", "sent the moment the unit is free, ahead of the next round");
+        b.tick(2.0);
+        b.tick(3.0);
+        assert_eq!(writes(&b).len(), 2, "nobody else asks while the relayed write is in flight");
+        reply(&mut b, ":READ?", 3.1);
+        b.tick(4.0);
+        assert_eq!(writes(&b).len(), 3, "and the askers go on after its answer");
+    }
+
+    #[test]
+    fn a_relayed_write_past_its_ttl_is_dropped_not_sent_late() {
+        let mut b = bench();
+        b.feed(&format!("{PROTOCOLS_ROOT}/visa/Device/DMM/34401A/Dev7/status"), b"online", false, 0.5);
+        b.tick(1.0);
+        relay(&mut b, ":READ?", 0.5, 1.1);
+        b.tick(5.0); // nothing answered NAB ALL; the request's moment passed
+        assert!(!writes(&b).contains(&":READ?".to_string()));
+        assert_eq!(b.relay.status()["units"][DEV]["expired"], 1);
+    }
+
+    #[test]
+    fn a_request_for_no_unit_is_refused() {
+        let mut b = bench();
+        b.feed(crate::topic::RELAY_TOPIC, br#"{"device": "nic/eth0", "command": "x"}"#, false, 1.0);
+        b.feed(crate::topic::RELAY_TOPIC, b"not json", false, 1.0);
+        assert!(writes(&b).is_empty());
+        assert_eq!(b.relay.status()["refused"], 1);
     }
 }

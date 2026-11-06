@@ -8,6 +8,8 @@ pub const CAPTURES_ROOT: &str = "APK.audio/System/Captures";
 /// What the recorder listens to: every live message under every protocol's device tree.
 pub const SOURCE_FILTER: &str = "APK.audio/System/Protocols/+/Device/#";
 pub const READING: &str = "Reading";
+/// Where other programs ask the recorder to write to a unit for them, behind its gate (askers/relay.rs).
+pub const RELAY_TOPIC: &str = "APK.audio/System/Protocols/capture-recorder/outgoing/write";
 
 /// (device, leaf) for a topic under `System/Protocols/<p>/Device/…`, else None.
 ///

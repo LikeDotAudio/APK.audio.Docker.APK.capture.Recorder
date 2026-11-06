@@ -38,12 +38,14 @@ Started with the portal broker (`POD.databus/DATABUS.Broker.MQTT/Docker/docker-c
 | Traces | `src/askers/tracer.rs` | each shown scope channel as preamble + BYTE points → `Trace/CHAN<n>` |
 | Screens | `src/askers/shooter.rs` | screen dumps on a climbing ladder — off by default (`screens = false`) |
 | The gate | `src/bench.rs` | **one exchange in flight per unit across every asker** (the golden rule of GPIB) |
+| Relay | `src/askers/relay.rs` | other programs' writes (WEB.OsApi's tone stepper, ⏻ ALL OFF) as requests on `…/Protocols/capture-recorder/outgoing/write`, sent first in line behind the same gate; one not sendable within its `ttl_s` is dropped, never sent late (ROAD-3553) |
 
 ## On the bus
 
 | Topic | Direction | Retained | Payload |
 |---|---|---|---|
 | `APK.audio/System/Protocols/+/Device/#` | in | both | everything the plugins say about their devices; `…/Reply` answers its askers |
+| `APK.audio/System/Protocols/capture-recorder/outgoing/write` | in | no | `{device, command, by, ttl_s}` — a write another program wants sent behind the gate |
 | `APK.audio/System/Protocols/visa/Device/<Family>/<Model>/<Dev>/Write` | out | no | one SCPI query (or stack) at a time per unit |
 | `APK.audio/System/Captures/Rig/<device>` | out | yes | `{device, ts, rig: {leaf: text}}` for a device with readings, when its rig changed |
 | `APK.audio/System/Captures/Attention/<device>` | out | yes | `{device, leaf, word, was, ts}` |

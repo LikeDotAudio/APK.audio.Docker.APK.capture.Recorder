@@ -105,6 +105,7 @@ impl Source {
     }
 }
 
+const ROUND_ROBIN_SKIP: &str = r":MEAS:(CONT|DIOD)";
 const NAB_SKIP: &str = r"MEAS|READ\?|FETC|INIT|\*TST|\*OPC|\*ESR|\*WAI|\*RST|\*LRN|EVEN|ERR|DATA|HCOP|SDUM|IMAG|CURV|TRAC|WAV|CAL";
 const NAB_INDEFINITE: &str = r"^\*IDN\?$|:DISP(LAY)?:TEXT|:SYST(EM)?:ERR";
 
@@ -148,6 +149,7 @@ pub struct Settings {
     pub round_robin_every_s: f64,
     pub round_robin_timeout_s: f64,
     pub round_robin_max_backoff_s: f64,
+    pub round_robin_skip: Regex,
     // traces
     pub traces: bool,
     pub trace_every_s: f64,
@@ -201,6 +203,7 @@ impl Settings {
             round_robin_every_s: src.f("round_robin_every_s", 1.0),
             round_robin_timeout_s: src.f("round_robin_timeout_s", 30.0),
             round_robin_max_backoff_s: src.f("round_robin_max_backoff_s", 300.0),
+            round_robin_skip: src.regex("round_robin_skip", ROUND_ROBIN_SKIP),
             traces: src.b("traces", true),
             trace_every_s: src.f("trace_every_s", 10.0),
             trace_points: src.n("trace_points", 1000),

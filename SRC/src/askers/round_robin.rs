@@ -124,6 +124,8 @@ pub struct RoundRobin {
     every: f64,
     timeout: f64,
     max_backoff: f64,
+    /// Functions never cycled to (`round_robin_skip`): continuity and diode BEEP.
+    skip: Regex,
     units: BTreeMap<String, Unit>,
 }
 
@@ -134,6 +136,7 @@ impl RoundRobin {
             every: s.round_robin_every_s,
             timeout: s.round_robin_timeout_s,
             max_backoff: s.round_robin_max_backoff_s,
+            skip: s.round_robin_skip.clone(),
             units: BTreeMap::new(),
         }
     }
@@ -152,7 +155,10 @@ impl RoundRobin {
             return;
         }
         let endpoints = lib.endpoints(device);
-        let cycle = measurements(&endpoints);
+        // NO BEEP CHECKS (owner, 2026-11-07): a 34401A in CONT or DIOD beeps on an open
+        // input, so a meter cycled through them beeped all day. Not in the loop.
+        let skip = &self.skip;
+        let cycle: Vec<Measure> = measurements(&endpoints).into_iter().filter(|m| !skip.is_match(&m.q)).collect();
         let lost: BTreeSet<String> = rec.store.as_ref().map(|s| s.known(device)).unwrap_or_default().into_iter().filter(|r| !r.1).map(|r| r.0).collect();
         let why = if cycle.is_empty() { Some("its library file declares no MEASure query".to_string()) } else { None };
         self.units.insert(device.to_string(), Unit {
@@ -282,6 +288,17 @@ mod tests {
 
     fn last_write(rec: &Recorder) -> String {
         String::from_utf8(rec.out.iter().rev().find(|o| o.topic.ends_with("/Write")).unwrap().payload.clone()).unwrap()
+    }
+
+    #[test]
+    fn continuity_and_diode_are_never_cycled_to() {
+        let s = Settings::defaults();
+        for q in [":MEAS:CONT?", ":MEAS:DIOD?"] {
+            assert!(s.round_robin_skip.is_match(q), "{q}");
+        }
+        for q in [":MEAS:VOLT:DC?", ":MEAS:RES?", ":MEAS:FRES?", ":MEAS:FREQ?"] {
+            assert!(!s.round_robin_skip.is_match(q), "{q}");
+        }
     }
 
     #[test]

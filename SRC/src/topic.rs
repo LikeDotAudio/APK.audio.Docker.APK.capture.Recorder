@@ -11,6 +11,25 @@ pub const READING: &str = "Reading";
 /// Where other programs ask the recorder to write to a unit for them, behind its gate
 /// (askers/relay.rs) — the contract's UNIT_GATE_TOPIC (contracts/src/unit-gate.ts).
 pub const RELAY_TOPIC: &str = apkaudio_contracts::capture_rule::UNIT_GATE_TOPIC;
+/// RECORD / STOP (owner, 2026-11-07: "how is that still looping? I don't recall hitting
+/// record"). Retained `1` / `0` (or `{"on": true}`), pressed on the OS taskbar. Stopped,
+/// no asker of the recorder's own sends a thing; the relay still serves everyone else.
+pub const RECORD_TOPIC: &str = "APK.audio/System/Protocols/capture-recorder/incoming/record";
+
+/// Whether a RECORD_TOPIC payload says record. Anything unreadable is STOP: off is safe.
+pub fn record_on(payload: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(payload);
+    let t = text.trim();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
+        if let Some(on) = v.get("on") {
+            return on.as_bool().unwrap_or(false);
+        }
+        if let Some(b) = v.as_bool() {
+            return b;
+        }
+    }
+    matches!(t.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "record")
+}
 
 /// (device, leaf) for a topic under `System/Protocols/<p>/Device/…`, else None.
 ///

@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use crate::askers::{nabber::Nabber, reader::Reader, relay::Relay, round_robin::RoundRobin, shooter::Shooter, tracer::Tracer, Busy};
 use crate::library::Library;
 use crate::recorder::Recorder;
-use crate::topic::{split_topic, RELAY_TOPIC, SOURCE_FILTER};
+use crate::topic::{split_topic, RECORD_TOPIC, RELAY_TOPIC, SOURCE_FILTER};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Who {
@@ -36,6 +36,8 @@ pub struct Bench {
     /// Other programs' writes, behind the same gate (always on).
     pub relay: Relay,
     pub started: f64,
+    /// RECORD / STOP — the askers run only while this is on (topic::RECORD_TOPIC). Starts stopped.
+    pub recording: bool,
 }
 
 impl Bench {
@@ -52,6 +54,7 @@ impl Bench {
             rec,
             lib,
             started: now,
+            recording: false,
         }
     }
 
@@ -82,6 +85,14 @@ impl Bench {
 
     /// One message off the bus.
     pub fn feed(&mut self, topic: &str, payload: &[u8], retained: bool, now: f64) {
+        if topic == RECORD_TOPIC {
+            let on = crate::topic::record_on(payload);
+            if on != self.recording {
+                println!("   {} [capture-recorder] {}", if on { "⏺" } else { "⏹" }, if on { "RECORD" } else { "STOP" });
+            }
+            self.recording = on;
+            return;
+        }
         if topic == RELAY_TOPIC {
             if !retained {
                 if let Some(device) = self.relay.request(payload, now) {
@@ -150,6 +161,9 @@ impl Bench {
         // a person's or another program's write first, ahead of the recorder's next round
         let busy = self.busy(Who::Relay);
         self.relay.tick(&mut self.rec, &busy, now);
+        if !self.recording {
+            return; // STOPPED: nothing of the recorder's own goes out
+        }
         let busy = self.busy(Who::Shoot);
         if let Some(a) = &mut self.shooter {
             a.tick(&mut self.rec, &self.lib, &busy, now);
@@ -177,6 +191,7 @@ impl Bench {
         let s = &self.rec.s;
         json!({
             "agent": {"name": "CAPTURE.Recorder", "version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(), "started": self.started},
+            "recording": self.recording,
             "screens": self.shooter.as_ref().map(Shooter::status),
             "nabs": self.nabber.as_ref().map(Nabber::status),
             "reading": self.reader.as_ref().map(Reader::status),
@@ -222,7 +237,35 @@ mod tests {
         }}))]);
         let mut rec = Recorder::new(Settings::defaults(), Some(Store::memory()));
         rec.online = true;
-        Bench::new(rec, lib, 0.0)
+        let mut b = Bench::new(rec, lib, 0.0);
+        b.recording = true;
+        b
+    }
+
+    #[test]
+    fn stopped_nothing_of_its_own_goes_out_but_the_relay_still_serves() {
+        let mut b = bench();
+        b.feed(RECORD_TOPIC, b"0", true, 0.5);
+        assert!(!b.recording);
+        b.feed(&format!("{PROTOCOLS_ROOT}/visa/Device/DMM/34401A/Dev7"), br#"{"model":"34401A"}"#, true, 0.6);
+        b.tick(1.0);
+        b.tick(2.0);
+        assert!(writes(&b).is_empty(), "{:?}", writes(&b));
+        b.feed(RELAY_TOPIC, format!(r#"{{"device":"{DEV}","command":"*IDN?","by":"page"}}"#).as_bytes(), false, 2.5);
+        b.tick(3.0);
+        assert_eq!(writes(&b), vec!["*IDN?".to_string()], "a page's write still goes");
+        b.feed(RECORD_TOPIC, br#"{"on": true}"#, true, 3.5);
+        assert!(b.recording);
+    }
+
+    #[test]
+    fn a_record_payload_reads_on_only_when_it_says_so() {
+        for on in [&b"1"[..], b"true", b"ON", b"record", br#"{"on":true}"#] {
+            assert!(crate::topic::record_on(on), "{:?}", String::from_utf8_lossy(on));
+        }
+        for off in [&b"0"[..], b"", b"false", b"stop", br#"{"on":false}"#, b"garbage"] {
+            assert!(!crate::topic::record_on(off), "{:?}", String::from_utf8_lossy(off));
+        }
     }
 
     fn writes(b: &Bench) -> Vec<String> {
@@ -303,6 +346,7 @@ mod tests {
         let mut rec = Recorder::new(Settings::defaults(), Some(Store::memory()));
         rec.online = true;
         let mut b = Bench::new(rec, lib, 0.0);
+        b.recording = true;
         b.reader = None;
         b.rounder = None;
         b.feed(&format!("{PROTOCOLS_ROOT}/visa/Device/DMM/34401A/Dev7/status"), b"online", false, 0.5);

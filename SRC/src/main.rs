@@ -23,7 +23,7 @@ use apkaudio_capture_recorder::config::{Settings, Source};
 use apkaudio_capture_recorder::library::Library;
 use apkaudio_capture_recorder::recorder::Recorder;
 use apkaudio_capture_recorder::store::Store;
-use apkaudio_capture_recorder::topic::{RELAY_TOPIC, SOURCE_FILTER};
+use apkaudio_capture_recorder::topic::{RECORD_TOPIC, RELAY_TOPIC, SOURCE_FILTER};
 use rumqttc::{Event, Packet, QoS};
 
 const AGENT: &str = "capture-recorder";
@@ -123,6 +123,7 @@ fn main() {
                             // EVERY ConnAck: rumqttc reconnects without the subscription.
                             let _ = client.try_subscribe(SOURCE_FILTER, QoS::AtMostOnce);
                             let _ = client.try_subscribe(RELAY_TOPIC, QoS::AtLeastOnce);
+                            let _ = client.try_subscribe(RECORD_TOPIC, QoS::AtLeastOnce);
                             let _ = tx.send(Msg::Connected);
                         }
                         Event::Incoming(Packet::Publish(p)) => {

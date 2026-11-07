@@ -59,6 +59,20 @@ impl Relay {
         self.units.iter().filter(|(_, u)| u.inflight.is_some()).map(|(d, _)| d)
     }
 
+    /// Units another program is WAITING on: a request queued, not yet sent.
+    ///
+    /// First in line means the askers yield to it. Holding back only a unit with
+    /// a relayed write IN FLIGHT was not enough: the relay's turn came after an
+    /// answer, but the nabber and the reader handle that answer first and chain
+    /// their next stack straight onto the unit, so under NAB ALL + READ ALWAYS
+    /// the relay never found it free. Every request then aged past its `ttl_s`
+    /// and was dropped unsent — a 33210A's GUI certificate read "no reply within
+    /// 8 s" on every command, 2026-11-07. An expired request is popped by the
+    /// next `pump`/`tick`, so a unit is held back at most one tick past it.
+    pub fn waiting(&self) -> impl Iterator<Item = &String> {
+        self.units.iter().filter(|(_, u)| !u.queue.is_empty()).map(|(d, _)| d)
+    }
+
     /// One request off the bus. Returns the device it queued for (to try at once), or None.
     pub fn request(&mut self, payload: &[u8], now: f64) -> Option<String> {
         let doc: Value = serde_json::from_slice(payload).ok()?;

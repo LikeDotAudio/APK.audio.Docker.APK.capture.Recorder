@@ -75,6 +75,7 @@ impl Bench {
         }
         if me != Who::Relay {
             out.extend(self.relay.inflight().cloned());
+            out.extend(self.relay.waiting().cloned()); // first in line: the askers yield to it
         }
         out
     }
@@ -289,6 +290,27 @@ mod tests {
         reply(&mut b, ":READ?", 3.1);
         b.tick(4.0);
         assert_eq!(writes(&b).len(), 3, "and the askers go on after its answer");
+    }
+
+    /// 2026-11-07: a unit with many NAB commands chained the next one onto every
+    /// answer, so the relay never found it free and every certify ask expired.
+    #[test]
+    fn a_waiting_relayed_write_goes_before_a_chaining_nab() {
+        let lib = fixture(&[("DMM", "34401A", json!({"endpoints": {
+            "get": {"Get_Function": {"scpi": "FUNC?"}, "Get_Range": {"scpi": "VOLT:RANG?"},
+                    "Get_Nplc": {"scpi": "VOLT:NPLC?"}, "Get_Zero": {"scpi": "ZERO:AUTO?"}},
+        }}))]);
+        let mut rec = Recorder::new(Settings::defaults(), Some(Store::memory()));
+        rec.online = true;
+        let mut b = Bench::new(rec, lib, 0.0);
+        b.reader = None;
+        b.rounder = None;
+        b.feed(&format!("{PROTOCOLS_ROOT}/visa/Device/DMM/34401A/Dev7/status"), b"online", false, 0.5);
+        b.tick(1.0);
+        let first = writes(&b).last().unwrap().clone();
+        relay(&mut b, "SYSTem:ERRor?", 8.0, 1.1);
+        reply(&mut b, &first, 1.2);
+        assert_eq!(writes(&b).last().unwrap(), "SYSTem:ERRor?", "{:?}", writes(&b));
     }
 
     #[test]

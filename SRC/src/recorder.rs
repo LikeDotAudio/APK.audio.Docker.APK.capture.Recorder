@@ -246,6 +246,7 @@ impl Recorder {
 
     /// One live message, into the rig (and the reads, for a recording device).
     pub fn ingest(&mut self, now: f64, device: &str, leaf: &str, payload: &[u8], retained: bool) {
+        const SELF_TEST_LEAF: &str = "SelfTest";
         let text = self.decode(payload);
         let rig = self.rigs.entry(device.to_string()).or_default();
         match &text {
@@ -258,6 +259,14 @@ impl Recorder {
         }
         if leaf.starts_with(&format!("{READING}/")) {
             self.has_readings.insert(device.to_string());
+        }
+        // The hourly self-test and calibration: kept for good, retained copy or live.
+        if leaf == SELF_TEST_LEAF {
+            if let (Some(t), Some(st)) = (&text, &mut self.store) {
+                if st.self_test(now, device, t) {
+                    self.count("self_tests", 1);
+                }
+            }
         }
         self.dirty.insert(device.to_string());
         if self.records(device) {
@@ -585,6 +594,25 @@ pub mod tests {
         again.has_readings.insert(d.into());
         again.ingest(3.0, d, "status", b"offline", false);
         assert_eq!(again.store.as_ref().unwrap().count("SELECT COUNT(*) FROM attention"), 1);
+    }
+
+    #[test]
+    fn the_hourly_self_test_and_calibration_are_kept_for_good_once_per_hour() {
+        let mut r = recorder();
+        let d = "visa/DMM/34401A/DevttyUSB1";
+        let doc = |hour: &str, count: i64| format!(
+            r#"{{"verdict":"pass","hour":"{hour}","calibration":{{"count":{count},"last":null}}}}"#);
+        r.ingest(1.0, d, "SelfTest", doc("2026-11-07T04:00:00.000Z", 35).as_bytes(), false);
+        r.ingest(2.0, d, "SelfTest", doc("2026-11-07T04:00:00.000Z", 35).as_bytes(), true); // retained again: same hour
+        r.ingest(3600.0, d, "SelfTest", doc("2026-11-07T05:00:00.000Z", 36).as_bytes(), false);
+        r.flush(3610.0);
+        let years = 3610.0 + 3.0 * 365.0 * 86400.0;
+        r.ingest(years, d, "Reading/volts", b"1", false);
+        r.flush(years + 10.0); // everything else is pruned by now
+        assert_eq!(rows(&r, "SELECT COUNT(*) FROM selftests"), 2, "one per hour, never pruned");
+        let kept = r.store.as_ref().unwrap().self_tests(d);
+        assert_eq!(kept[0].0, "2026-11-07T05:00:00.000Z");
+        assert_eq!(kept[0].4, Some(36));
     }
 
     #[test]

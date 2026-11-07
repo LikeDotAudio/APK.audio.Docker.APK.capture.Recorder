@@ -24,6 +24,9 @@ CREATE TABLE IF NOT EXISTS blobs (sha TEXT PRIMARY KEY, format TEXT, data BLOB N
 CREATE TABLE IF NOT EXISTS nab_known (device TEXT NOT NULL, command TEXT NOT NULL, ok INTEGER NOT NULL, why TEXT, ts REAL NOT NULL,
                                       PRIMARY KEY (device, command));
 CREATE TABLE IF NOT EXISTS agent (name TEXT PRIMARY KEY, ts REAL NOT NULL, doc TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS selftests (hour TEXT NOT NULL, device TEXT NOT NULL, ts REAL NOT NULL, verdict TEXT,
+                                      calibrated TEXT, since_days REAL, cal_count INTEGER, doc TEXT NOT NULL,
+                                      PRIMARY KEY (device, hour));
 ";
 
 /// The database, or nothing (a recorder with no file still broadcasts).
@@ -78,6 +81,32 @@ impl Store {
     pub fn read(&mut self, ts: f64, device: &str, leaf: &str, value: Option<&str>) {
         self.begin();
         let _ = self.db.execute("INSERT INTO reads VALUES (?,?,?,?)", params![ts, device, leaf, value]);
+    }
+
+    /// A unit's hourly self-test report (`<device>/SelfTest`, AUDIO.komand's the_hour), with its
+    /// calibration — one row per device per hour, NEVER PRUNED: the unit's own record of how it
+    /// tested and how long since it was calibrated (owner, 2026-11-07). The retained copy read
+    /// again on a restart is the same (device, hour) and adds nothing.
+    pub fn self_test(&mut self, ts: f64, device: &str, doc: &str) -> bool {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(doc) else { return false };
+        let Some(hour) = v.get("hour").and_then(|h| h.as_str()) else { return false };
+        let cal = v.get("calibration");
+        self.begin();
+        self.db.execute("INSERT OR IGNORE INTO selftests VALUES (?,?,?,?,?,?,?,?)", params![
+            hour, device, ts, v.get("verdict").and_then(|x| x.as_str()),
+            cal.and_then(|c| c.get("last")).and_then(|x| x.as_str()),
+            cal.and_then(|c| c.get("since_days")).and_then(|x| x.as_f64()),
+            cal.and_then(|c| c.get("count")).and_then(|x| x.as_i64()),
+            doc,
+        ]).map(|n| n == 1).unwrap_or(false)
+    }
+
+    /// (hour, verdict, calibrated, since_days, count) of one device, newest first.
+    pub fn self_tests(&self, device: &str) -> Vec<(String, Option<String>, Option<String>, Option<f64>, Option<i64>)> {
+        let Ok(mut q) = self.db.prepare("SELECT hour, verdict, calibrated, since_days, cal_count FROM selftests \
+                                          WHERE device=? ORDER BY hour DESC") else { return Vec::new() };
+        q.query_map(params![device], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .map(|rows| rows.flatten().collect()).unwrap_or_default()
     }
 
     pub fn rig(&mut self, ts: f64, device: &str, readings: u32, state: &[u8]) {

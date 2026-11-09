@@ -335,6 +335,24 @@ mod tests {
         assert_eq!(writes(&b).len(), 3, "and the askers go on after its answer");
     }
 
+    #[test]
+    fn a_slow_relayed_write_is_not_prematurely_timed_out_before_its_ttl() {
+        let mut b = bench();
+        b.feed(&format!("{PROTOCOLS_ROOT}/visa/Device/DMM/34401A/Dev7/status"), b"online", false, 0.5);
+        b.tick(1.0);
+        let first = writes(&b)[0].clone();
+        // A slow self-test or trace reading with a 35 s TTL:
+        relay(&mut b, "*TST?", 35.0, 1.1);
+        reply(&mut b, &first, 1.2);
+        assert_eq!(writes(&b).last().unwrap(), "*TST?");
+        // Past the default 10 s timeout, at 20 s:
+        b.tick(20.0);
+        assert_eq!(writes(&b).len(), 2, "nobody else may ask while the slow command is still within its TTL");
+        reply(&mut b, "*TST?", 25.0);
+        b.tick(26.0);
+        assert_eq!(writes(&b).len(), 3, "after it answers, the next round may proceed");
+    }
+
     /// 2026-11-07: a unit with many NAB commands chained the next one onto every
     /// answer, so the relay never found it free and every certify ask expired.
     #[test]

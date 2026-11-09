@@ -92,8 +92,9 @@ impl Relay {
     pub fn pump(&mut self, device: &str, rec: &mut Recorder, busy: &Busy, now: f64) {
         let timeout = self.timeout;
         let Some(u) = self.units.get_mut(device) else { return };
-        if let Some((_, sent)) = &u.inflight {
-            if now - sent <= timeout {
+        if let Some((r, sent)) = &u.inflight {
+            let limit = (r.until - sent).max(timeout);
+            if now - sent <= limit {
                 return;
             }
             u.inflight = None; // a write the plugin never answered: the unit is free again

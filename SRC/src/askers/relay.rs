@@ -18,6 +18,12 @@
 //! unit's own `/Reply`, which the asker that asked hears for itself; the relay
 //! only watches it to free the unit (or `relay_timeout_s`, for a write the
 //! plugin never answers).
+//!
+//! WHO ASKED (ROAD-3616): a request may carry `"correlation_id"`. It is then
+//! written as `{"command", "correlation_id"}` (PLUGIN.VISA's envelope), the
+//! plugin echoes the id on `/Reply`, and the asker — and this relay, freeing
+//! the unit — match that answer by id, not by command text, so two askers
+//! asking the same query never take each other's answer.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -33,6 +39,28 @@ struct Request {
     command: String,
     by: String,
     until: f64,
+    /// The asker's id, carried to `/Write` and back on `/Reply` (ROAD-3616).
+    id: Option<String>,
+}
+
+impl Request {
+    /// What goes on the unit's `/Write`: the command, or its envelope with the asker's id.
+    fn payload(&self) -> String {
+        match &self.id {
+            Some(id) => json!({"command": self.command, "correlation_id": id}).to_string(),
+            None => self.command.clone(),
+        }
+    }
+
+    /// Does this `/Reply` answer this request? By id when both carry one; by command
+    /// when the reply carries none (a plugin from before the id).
+    fn answered_by(&self, env: &Value) -> bool {
+        match (&self.id, env.get("correlation_id").and_then(Value::as_str)) {
+            (Some(mine), Some(theirs)) => mine == theirs,
+            (None, Some(_)) => false,
+            (_, None) => self.command == echoed(env),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -84,7 +112,8 @@ impl Relay {
         }
         let ttl = doc.get("ttl_s").and_then(Value::as_f64).filter(|t| *t > 0.0).unwrap_or(self.ttl);
         let by = doc.get("by").and_then(Value::as_str).unwrap_or("someone").to_string();
-        self.units.entry(device.clone()).or_default().queue.push_back(Request { command, by, until: now + ttl });
+        let id = doc.get("correlation_id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        self.units.entry(device.clone()).or_default().queue.push_back(Request { command, by, until: now + ttl, id });
         Some(device)
     }
 
@@ -111,7 +140,7 @@ impl Relay {
             return;
         }
         let r = u.queue.pop_front().unwrap();
-        rec.write(device, &r.command);
+        rec.write(device, &r.payload());
         u.sent += 1;
         u.inflight = Some((r, now));
     }
@@ -126,7 +155,7 @@ impl Relay {
     /// A `/Reply` (already recorded): frees the unit when it answers the relayed write.
     pub fn reply(&mut self, device: &str, env: &Value) -> bool {
         let Some(u) = self.units.get_mut(device) else { return false };
-        if u.inflight.as_ref().map(|(r, _)| r.command == echoed(env)).unwrap_or(false) {
+        if u.inflight.as_ref().map(|(r, _)| r.answered_by(env)).unwrap_or(false) {
             u.inflight = None;
             return true;
         }
@@ -137,7 +166,7 @@ impl Relay {
         json!({"ttl_s": self.ttl, "timeout_s": self.timeout, "refused": self.refused,
                "units": self.units.iter().map(|(d, u)| (d.clone(), json!({
                    "queued": u.queue.len(), "sent": u.sent, "expired": u.expired,
-                   "inflight": u.inflight.as_ref().map(|(r, t)| json!({"command": r.command, "by": r.by, "sent": t})),
+                   "inflight": u.inflight.as_ref().map(|(r, t)| json!({"command": r.command, "by": r.by, "sent": t, "id": r.id})),
                }))).collect::<serde_json::Map<_, _>>()})
     }
 }

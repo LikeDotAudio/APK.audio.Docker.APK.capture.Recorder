@@ -386,6 +386,29 @@ mod tests {
         assert_eq!(b.relay.status()["units"][DEV]["expired"], 1);
     }
 
+    /// ROAD-3616: a request with an asker's id goes out enveloped, and only the
+    /// reply with that id frees the unit — another asker's same query does not.
+    #[test]
+    fn a_relayed_write_with_an_id_is_enveloped_and_freed_only_by_its_own_answer() {
+        let mut b = bench();
+        b.recording = false;
+        b.feed(&format!("{PROTOCOLS_ROOT}/visa/Device/DMM/34401A/Dev7/status"), b"online", false, 0.5);
+        b.feed(crate::topic::RELAY_TOPIC, json!({"device": DEV, "command": "*IDN?", "by": "gui-certificate",
+                                                 "correlation_id": "cert-1"}).to_string().as_bytes(), false, 1.0);
+        let sent: Value = serde_json::from_str(writes(&b).last().unwrap()).unwrap();
+        assert_eq!(sent, json!({"command": "*IDN?", "correlation_id": "cert-1"}));
+        let r = |id: &str| json!({"command": "*IDN?", "raw": "x", "correlation_id": id}).to_string();
+        b.feed(&format!("{PROTOCOLS_ROOT}/visa/Device/DMM/34401A/Dev7/Reply"), r("page-9").as_bytes(), false, 1.1);
+        assert!(b.relay.status()["units"][DEV]["inflight"].is_object(), "someone else's *IDN? answer");
+        b.feed(&format!("{PROTOCOLS_ROOT}/visa/Device/DMM/34401A/Dev7/Reply"), r("cert-1").as_bytes(), false, 1.2);
+        assert!(b.relay.status()["units"][DEV]["inflight"].is_null());
+        // a plugin from before the id answers without one: the command still frees it
+        b.feed(crate::topic::RELAY_TOPIC, json!({"device": DEV, "command": "*IDN?", "correlation_id": "cert-2"})
+            .to_string().as_bytes(), false, 1.3);
+        reply(&mut b, "*IDN?", 1.4);
+        assert!(b.relay.status()["units"][DEV]["inflight"].is_null());
+    }
+
     #[test]
     fn a_request_for_no_unit_is_refused() {
         let mut b = bench();

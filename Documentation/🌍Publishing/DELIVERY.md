@@ -19,3 +19,7 @@ From this repository's own commits (the commit message is the record):
 - Relay: a request's "trace": true rides its id's envelope to the unit (🐞 Retry with debug) (`6a5ae48`)
 - NAB ALL asks a setting once: an answer that holds (nab_settle_after = 2 rounds) is settled and leaves the stack; asked again only after anybody's set on that unit, its return from quiet, or nab_settled_every_s (0 = never) (`08325db`)
 - pin sdk-v2.4 (ROAD-3731: contracts 2.4.0 published) (`86f40cc`)
+- F (FOCUS) and K (KILL) per unit, retained on capture-recorder/incoming/{focus,kill}/<capture> (`a966a3a`)
+- TRUST: a tombstoned unit is a gap — one NULL per value, then nothing kept and no rigs until it answers (`d9280b2`)
+- TRUST: a unit never proven within trust_s of the start is offline too (`a5b71e4`)
+- RECORD sessions: every RECORD / STOP edge kept with its time in `sessions`; a run that ended recording is closed at its last status (ROAD-3744) (`11a885a`)

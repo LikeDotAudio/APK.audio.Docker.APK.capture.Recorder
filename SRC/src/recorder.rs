@@ -29,6 +29,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::config::Settings;
+use crate::repeats::Repeats;
 use crate::rig::{self, LeafValue, Rig};
 use crate::slots;
 use crate::store::{self, Store};
@@ -137,6 +138,8 @@ pub struct Recorder {
     fresh: HashMap<String, HashMap<String, f64>>,
     /// When trust was first judged (the recorder's start): a unit never proven within trust_s of it is tombstoned.
     born: Option<f64>,
+    /// REPEATING READINGS and the person's mutes (src/repeats.rs): every data row passes `keep_value`.
+    pub repeats: Repeats,
 }
 
 /// A data leaf: what a rig snapshot claims was measured (vs the unit's document, status…).
@@ -163,7 +166,8 @@ impl Recorder {
         for k in ["reads", "rigs", "attention"] {
             counts.insert(k.to_string(), 0);
         }
-        Recorder {
+        let repeats = Repeats::new(&s);
+        let mut r = Recorder {
             s,
             store,
             rigs: BTreeMap::new(),
@@ -184,7 +188,10 @@ impl Recorder {
             gap: BTreeMap::new(),
             fresh: HashMap::new(),
             born: None,
-        }
+            repeats,
+        };
+        r.load_mutes();
+        r
     }
 
     /// False while the unit is KILLed: what it says is not recorded.
@@ -232,6 +239,7 @@ impl Recorder {
         if already || leaves.is_empty() || !self.kept(device) {
             return; // a restart finds the gap's NULL already written; nothing recorded, nothing to close
         }
+        let leaves: Vec<String> = leaves.into_iter().filter(|l| self.keep_value(device, l, None, now)).collect();
         if let Some(st) = &mut self.store {
             for leaf in &leaves {
                 st.read(now, device, leaf, None);
@@ -394,7 +402,7 @@ impl Recorder {
         }
         self.dirty.insert(device.to_string());
         if self.records(device) {
-            if !retained {
+            if !retained && self.keep_value(device, leaf, text.as_deref(), now) {
                 if let Some(st) = &mut self.store {
                     st.read(now, device, leaf, text.as_deref());
                     self.count("reads", 1);
@@ -451,10 +459,11 @@ impl Recorder {
         rig.retain(|k, _| !k.starts_with("Nab/") || leaves.contains_key(k));
         rig.extend(leaves.iter().map(|(k, v)| (k.clone(), v.clone())));
         self.has_readings.insert(device.to_string());
-        let doc = json!({"command": command, "leaves": leaves.iter().map(|(k, v)| (k.clone(), Value::String(v.text()))).collect::<serde_json::Map<_, _>>()});
-        if let Some(st) = &mut self.store {
-            st.read(now, device, "Nab", Some(&doc.to_string()));
-            self.count("reads", 1);
+        if let Some(doc) = self.kept_doc(device, leaves, command, now) {
+            if let Some(st) = &mut self.store {
+                st.read(now, device, "Nab", Some(&doc));
+                self.count("reads", 1);
+            }
         }
         self.count("nabs", 1);
         self.write_rig(device, now);
@@ -476,11 +485,12 @@ impl Recorder {
         let rig = self.rigs.entry(device.to_string()).or_default();
         rig.retain(|k, _| !k.starts_with("Trace/") || leaves.contains_key(k));
         rig.extend(leaves.iter().map(|(k, v)| (k.clone(), LeafValue::Text(v.clone()))));
+        let kept: Vec<(&String, &String)> = leaves.iter().filter(|(l, t)| self.keep_value(device, l, Some(t), now)).collect();
         if let Some(st) = &mut self.store {
-            for (leaf, text) in leaves {
+            for (leaf, text) in &kept {
                 st.read(now, device, leaf, Some(text));
             }
-            self.count("reads", leaves.len() as u64);
+            self.count("reads", kept.len() as u64);
         }
         self.count("traces", leaves.len() as u64);
         self.write_rig(device, now);
@@ -501,10 +511,11 @@ impl Recorder {
         let rig = self.rigs.entry(device.to_string()).or_default();
         rig.extend(leaves.iter().map(|(k, v)| (k.clone(), v.clone())));
         self.has_readings.insert(device.to_string());
-        let doc = json!({"command": command, "leaves": leaves.iter().map(|(k, v)| (k.clone(), Value::String(v.text()))).collect::<serde_json::Map<_, _>>()});
-        if let Some(st) = &mut self.store {
-            st.read(now, device, "Read", Some(&doc.to_string()));
-            self.count("reads", 1);
+        if let Some(doc) = self.kept_doc(device, leaves, command, now) {
+            if let Some(st) = &mut self.store {
+                st.read(now, device, "Read", Some(&doc));
+                self.count("reads", 1);
+            }
         }
         self.write_rig(device, now);
         self.dirty.remove(device);
@@ -525,8 +536,11 @@ impl Recorder {
         let body = value.text();
         self.rigs.entry(device.to_string()).or_default().insert(leaf.to_string(), value);
         self.has_readings.insert(device.to_string());
+        let keep = self.keep_value(device, leaf, Some(&body), now);
         if let Some(st) = &mut self.store {
-            st.read(now, device, leaf, Some(&body));
+            if keep {
+                st.read(now, device, leaf, Some(&body));
+            }
             if let Some(q) = query {
                 st.learn_if_new(device, q, now);
             }
@@ -534,6 +548,19 @@ impl Recorder {
         self.count("round_robin", 1);
         self.write_rig(device, now);
         self.commit();
+    }
+
+    /// One asker's snapshot as the read row that holds it: only the leaves `keep_value`
+    /// keeps (a muted one only when it changed, or for its hourly proof); None when none is.
+    fn kept_doc(&mut self, device: &str, leaves: &BTreeMap<String, LeafValue>, command: &str, now: f64) -> Option<String> {
+        let mut kept = serde_json::Map::new();
+        for (k, v) in leaves {
+            let text = v.text();
+            if self.keep_value(device, k, Some(&text), now) {
+                kept.insert(k.clone(), Value::String(text));
+            }
+        }
+        (!kept.is_empty() || leaves.is_empty()).then(|| json!({"command": command, "leaves": kept}).to_string())
     }
 
     /// Write one device's rig row, unless it is the same as the last.

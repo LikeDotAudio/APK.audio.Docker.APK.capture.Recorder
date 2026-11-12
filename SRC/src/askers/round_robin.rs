@@ -16,6 +16,9 @@
 //!
 //! WHAT IT WRITES — `Reading/RoundRobin/<FUNC>` {value, unit, command} and one
 //! `reads` row each, so /api/os/captures/reads?leaf=… is that function's series.
+//!
+//! MUTED (src/repeats.rs): a function whose leaf a person muted is skipped in the cycle and
+//! cycled to only every `mute_ask_every_s`, so a change is still caught.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
@@ -117,6 +120,8 @@ struct Unit {
     rounds: u64,
     last: BTreeMap<String, Value>,
     why: Option<String>,
+    /// function -> when a MUTED one was last cycled to
+    mute_asked: BTreeMap<String, f64>,
 }
 
 pub struct RoundRobin {
@@ -126,6 +131,7 @@ pub struct RoundRobin {
     max_backoff: f64,
     /// Functions never cycled to (`round_robin_skip`): continuity and diode BEEP.
     skip: Regex,
+    mute_every: f64,
     units: BTreeMap<String, Unit>,
 }
 
@@ -137,6 +143,7 @@ impl RoundRobin {
             timeout: s.round_robin_timeout_s,
             max_backoff: s.round_robin_max_backoff_s,
             skip: s.round_robin_skip.clone(),
+            mute_every: s.mute_ask_every_s,
             units: BTreeMap::new(),
         }
     }
@@ -164,7 +171,7 @@ impl RoundRobin {
         self.units.insert(device.to_string(), Unit {
             cycle: cycle.into_iter().filter(|c| !lost.contains(&norm(&c.q))).collect(),
             i: 0, inflight: None, sent: 0.0, next: now, backoff: 0.0, remote: remote_command(&endpoints), remote_at: 0.0,
-            rounds: 0, last: BTreeMap::new(), why,
+            rounds: 0, last: BTreeMap::new(), why, mute_asked: BTreeMap::new(),
         });
     }
 
@@ -193,14 +200,30 @@ impl RoundRobin {
         for device in seen {
             self.consider(&device, now, rec, lib);
         }
-        let (every, timeout, max_backoff) = (self.every, self.timeout, self.max_backoff);
+        let (every, timeout, max_backoff, mute_every) = (self.every, self.timeout, self.max_backoff, self.mute_every);
         for (device, u) in self.units.iter_mut() {
             if u.inflight.is_some() && now - u.sent > timeout {
                 Self::quiet(every, max_backoff, u, now, "no answer");
             }
             if u.inflight.is_none() && !u.cycle.is_empty() && now >= u.next && !busy.contains(device) && rec.online {
                 u.i %= u.cycle.len();
+                // a MUTED function is passed over until its slow cadence comes round
+                let muted = rec.repeats.muted_of(device);
+                let due = |f: &str, u: &Unit| !muted.contains(&leaf_of(f))
+                    || now - u.mute_asked.get(f).copied().unwrap_or(f64::MIN) >= mute_every;
+                let n = u.cycle.len();
+                let Some(j) = (0..n).map(|step| (u.i + step) % n).find(|j| due(&u.cycle[*j].func, u)) else {
+                    u.next = now + every; // every function muted, none due yet
+                    continue;
+                };
+                if j < u.i {
+                    u.rounds += 1; // passed the end of the cycle
+                }
+                u.i = j;
                 let m = u.cycle[u.i].clone();
+                if muted.contains(&leaf_of(&m.func)) {
+                    u.mute_asked.insert(m.func.clone(), now);
+                }
                 rec.write(device, &m.q);
                 u.inflight = Some(m);
                 u.sent = now;
@@ -343,6 +366,25 @@ mod tests {
         let mut again = RoundRobin::new(&Settings::defaults());
         again.tick(&mut rec, &lib, &Busy::new(), 5.0);
         assert_eq!(again.units[DEV].cycle.len(), 2);
+    }
+
+    #[test]
+    fn a_muted_function_is_passed_over_until_its_slow_cadence() {
+        let (mut rr, mut rec, lib) = setup();
+        rec.mute_command(format!(r#"{{"device":"{DEV}","leaf":"Reading/RoundRobin/VOLT_AC","on":true}}"#).as_bytes(), false, 0.5);
+        let mut asked = Vec::new();
+        let mut t = 1.0;
+        for _ in 0..6 {
+            rr.tick(&mut rec, &lib, &Busy::new(), t);
+            let q = last_write(&rec);
+            rr.reply(DEV, &json!({"command": q, "raw": "+1.0E+00"}), t + 0.1, &mut rec);
+            asked.push(q);
+            t += 2.0;
+        }
+        assert_eq!(asked, vec![":MEAS:VOLT:DC?", ":MEAS:VOLT:AC?", ":MEAS:RES?", ":MEAS:VOLT:DC?", ":MEAS:RES?", ":MEAS:VOLT:DC?"],
+                   "asked once (its first time), then passed over");
+        rr.tick(&mut rec, &lib, &Busy::new(), 610.0);
+        assert_eq!(last_write(&rec), ":MEAS:VOLT:AC?", "ten minutes on: cycled to again");
     }
 
     #[test]

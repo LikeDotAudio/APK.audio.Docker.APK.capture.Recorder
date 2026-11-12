@@ -20,6 +20,11 @@
 //! others. Then only known-good commands are stacked, in chunks of at most
 //! `nab_max_chars`, indefinite answers (`*IDN?`) last and ending their stack
 //! (IEEE 488.2). A stack that fails sends its commands back to be learned alone.
+//!
+//! MUTED (src/repeats.rs, owner 2026-11-12: "maybe even shrinks the NAB command"): a setting
+//! a person muted (`Nab/<name>`, or the plugin's own `Reading/<name>` of it) leaves the stack —
+//! the stack gets shorter — and is asked ALONE every `mute_ask_every_s`, so a change is still
+//! caught. It was qualified alone already; a settled one is not asked at all, as before.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::OnceLock;
@@ -96,6 +101,10 @@ struct Unit {
     /// Somebody set something on this unit: every settled command is asked again once.
     dirty: bool,
     settled_at: f64,
+    /// When the muted settings are next asked, each alone.
+    mute_next: f64,
+    /// How many of its commands were muted at the last plan.
+    muted_n: usize,
 }
 
 struct Cfg {
@@ -109,6 +118,7 @@ struct Cfg {
     unverified: bool,
     settle_after: u32,
     settled_every: f64,
+    mute_every: f64,
 }
 
 pub struct Nabber {
@@ -131,6 +141,7 @@ impl Nabber {
                 unverified: s.nab_unverified,
                 settle_after: s.nab_settle_after.max(1),
                 settled_every: s.nab_settled_every_s,
+                mute_every: s.mute_ask_every_s,
             },
             units: BTreeMap::new(),
             none: BTreeSet::new(),
@@ -183,7 +194,8 @@ impl Nabber {
             }
             if u.inflight.is_none() && now >= u.next {
                 if u.chunks.is_empty() {
-                    plan(cfg, u, now);
+                    let muted = muted_names(device, u, rec);
+                    plan(cfg, u, now, &muted);
                 }
                 send(cfg, device, u, rec, busy, now);
             }
@@ -235,6 +247,8 @@ impl Nabber {
                         // asked once and holding: left out of the rounds until a set or a return
                         "settled": u.settled.len(),
                         "asking": u.commands.iter().filter(|c| u.known.get(&c.q) == Some(&true) && !u.settled.contains(&c.q)).count(),
+                        // muted by a person: out of the stack, asked alone every mute_ask_every_s
+                        "muted": u.muted_n,
                         "every_s": every, "nabs": u.nabs, "failures": u.failures, "last": u.last, "why": u.why,
                     }))
                 })
@@ -243,8 +257,22 @@ impl Nabber {
     }
 }
 
-/// The next round: the commands not yet learned, alone; else the known-good ones, stacked.
-fn plan(cfg: &Cfg, u: &mut Unit, now: f64) {
+/// The names of this unit's commands a person muted: `Nab/<name>` (this asker's leaf) or
+/// `Reading/<name>` (the plugin's own publish of the same answer).
+fn muted_names(device: &str, u: &Unit, rec: &Recorder) -> BTreeSet<String> {
+    let muted = rec.repeats.muted_of(device);
+    if muted.is_empty() {
+        return BTreeSet::new();
+    }
+    u.commands.iter()
+        .filter(|c| muted.contains(&format!("Nab/{}", c.name)) || muted.contains(&format!("Reading/{}", c.name)))
+        .map(|c| c.name.clone())
+        .collect()
+}
+
+/// The next round: the commands not yet learned, alone; else the known-good ones, stacked —
+/// minus the muted ones, which are asked alone every `mute_every` (after the stack).
+fn plan(cfg: &Cfg, u: &mut Unit, now: f64, muted: &BTreeSet<String>) {
     u.round.clear();
     let unknown: Vec<Cmd> = u.commands.iter().filter(|c| !u.known.contains_key(&c.q)).cloned().collect();
     if !unknown.is_empty() {
@@ -257,6 +285,14 @@ fn plan(cfg: &Cfg, u: &mut Unit, now: f64) {
     }
     let good: Vec<&Cmd> = u.commands.iter()
         .filter(|c| u.known.get(&c.q) == Some(&true) && !u.settled.contains(&c.q)).collect();
+    u.muted_n = muted.len();
+    let (alone, good): (Vec<&Cmd>, Vec<&Cmd>) = good.into_iter().partition(|c| muted.contains(&c.name));
+    let alone: Vec<Cmd> = if !alone.is_empty() && now >= u.mute_next {
+        u.mute_next = now + cfg.mute_every;
+        alone.into_iter().cloned().collect()
+    } else {
+        Vec::new()
+    };
     // Indefinite answers LAST: one may only end a compound query.
     let (ind, def): (Vec<&Cmd>, Vec<&Cmd>) = good.into_iter().partition(|c| cfg.indefinite.is_match(&c.q));
     let (mut chunk, mut chunks, mut size) = (Vec::new(), VecDeque::new(), 0usize);
@@ -275,6 +311,7 @@ fn plan(cfg: &Cfg, u: &mut Unit, now: f64) {
     if !chunk.is_empty() {
         chunks.push_back(chunk);
     }
+    chunks.extend(alone.into_iter().map(|c| vec![c])); // muted: each alone, on the slow cadence
     u.chunks = chunks;
 }
 
@@ -499,6 +536,32 @@ mod tests {
         reply(&mut n, &mut rec, json!({"command": ":FUNC?;:VOLT:RANG?;*IDN?", "raw": "\"VOLT\";+1.0E+02;\"HP,34401A,0,1\""}), 80.1);
         n.tick(&mut rec, &lib, &Busy::new(), 100.0);
         assert_eq!(last_write(&rec), ":VOLT:RANG?");
+    }
+
+    #[test]
+    fn a_muted_setting_leaves_the_stack_and_is_asked_alone_on_the_slow_cadence() {
+        let (mut n, mut rec, lib) = setup();
+        n.tick(&mut rec, &lib, &Busy::new(), 1.0);
+        reply(&mut n, &mut rec, json!({"command": ":FUNC?", "raw": "\"VOLT\""}), 1.1);
+        reply(&mut n, &mut rec, json!({"command": ":VOLT:RANG?", "raw": "+1.0E+01"}), 1.2);
+        reply(&mut n, &mut rec, json!({"command": "*IDN?", "raw": "\"HP,34401A,0,1\""}), 1.3);
+        rec.mute_command(format!(r#"{{"device":"{DEV}","leaf":"Nab/Get_Range","on":true}}"#).as_bytes(), false, 5.0);
+        n.tick(&mut rec, &lib, &Busy::new(), 20.0);
+        assert_eq!(last_write(&rec), ":FUNC?;*IDN?", "the stack is shorter");
+        reply(&mut n, &mut rec, json!({"command": ":FUNC?;*IDN?", "raw": "\"VOLT\";\"HP,34401A,0,1\""}), 20.1);
+        assert_eq!(last_write(&rec), ":VOLT:RANG?", "then the muted one, alone");
+        reply(&mut n, &mut rec, json!({"command": ":VOLT:RANG?", "raw": "+1.0E+01"}), 20.2);
+        // unsettle FUNC so a round goes out, and look: the muted one waits its ten minutes
+        n.units.get_mut(DEV).unwrap().settled.clear();
+        n.tick(&mut rec, &lib, &Busy::new(), 40.0);
+        assert_eq!(last_write(&rec), ":FUNC?;*IDN?");
+        reply(&mut n, &mut rec, json!({"command": ":FUNC?;*IDN?", "raw": "\"VOLT\";\"HP,34401A,0,1\""}), 40.1);
+        assert_eq!(last_write(&rec), ":FUNC?;*IDN?", "not asked again within mute_ask_every_s");
+        n.units.get_mut(DEV).unwrap().settled.clear();
+        n.tick(&mut rec, &lib, &Busy::new(), 20.0 + 600.0);
+        reply(&mut n, &mut rec, json!({"command": ":FUNC?;*IDN?", "raw": "\"VOLT\";\"HP,34401A,0,1\""}), 620.1);
+        assert_eq!(last_write(&rec), ":VOLT:RANG?", "ten minutes on: asked alone again");
+        assert_eq!(n.status()[DEV]["muted"], 1);
     }
 
     #[test]

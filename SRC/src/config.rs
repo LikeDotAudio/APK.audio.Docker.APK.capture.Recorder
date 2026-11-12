@@ -164,6 +164,11 @@ pub struct Settings {
     // the relay (ROAD-3553): other programs' writes behind the same gate
     pub relay_ttl_s: f64,
     pub relay_timeout_s: f64,
+    // REPEATING READINGS (src/repeats.rs, owner 2026-11-12)
+    pub repeat_count: u32,
+    pub mute_proof_every_s: f64,
+    pub mute_ask_every_s: f64,
+    pub repeat_problem_ttl_s: u64,
     // the agent's own
     pub status_every_s: f64,
     pub setups_file: String,
@@ -219,6 +224,10 @@ impl Settings {
             trace_devices: src.pairs("trace_devices"),
             relay_ttl_s: src.f("relay_ttl_s", 5.0),
             relay_timeout_s: src.f("relay_timeout_s", 10.0),
+            repeat_count: (src.n("repeat_count", 10) as u32).max(2),
+            mute_proof_every_s: src.f("mute_proof_every_s", 3600.0),
+            mute_ask_every_s: src.f("mute_ask_every_s", 600.0),
+            repeat_problem_ttl_s: src.n("repeat_problem_ttl_s", 900) as u64,
             status_every_s: src.f("status_every_s", 10.0),
             setups_file: src.get("setups_file", "setups.sqlite"),
         }
@@ -252,5 +261,6 @@ mod tests {
         assert!(!s.nab_skip.is_match(":VOLT:RANG?"));
         assert!(s.nab_indefinite.is_match("*IDN?"));
         assert_eq!(s.round_robin_families, vec!["DMM", "LCR", "Power"]);
+        assert_eq!((s.repeat_count, s.mute_proof_every_s, s.mute_ask_every_s), (10, 3600.0, 600.0));
     }
 }

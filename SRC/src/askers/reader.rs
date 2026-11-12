@@ -23,6 +23,10 @@
 //!
 //! WHAT IT WRITES — each field as `Reading/<endpoint>/<field>` {value, unit,
 //! command}, one `reads` row per answer, the rig written at that moment.
+//!
+//! MUTED (src/repeats.rs, owner 2026-11-12): a field a person muted leaves its stack — the
+//! stack is asked without it (its other queries were each qualified alone, so the shorter
+//! stack is still only qualified queries) — and is asked ALONE every `mute_ask_every_s`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -126,6 +130,9 @@ struct Unit {
     learned: u32,
     remote: Option<String>,
     remote_at: Option<f64>,
+    /// When the muted fields are next asked, each alone.
+    mute_next: f64,
+    muted: usize,
 }
 
 struct Cfg {
@@ -133,6 +140,7 @@ struct Cfg {
     idle: f64,
     timeout: f64,
     max_backoff: f64,
+    mute_every: f64,
 }
 
 pub struct Reader {
@@ -146,7 +154,8 @@ pub struct Reader {
 impl Reader {
     pub fn new(s: &Settings) -> Self {
         Reader {
-            cfg: Cfg { active: s.read_active_every_s, idle: s.read_idle_every_s, timeout: s.read_timeout_s, max_backoff: s.nab_max_backoff_s },
+            cfg: Cfg { active: s.read_active_every_s, idle: s.read_idle_every_s, timeout: s.read_timeout_s, max_backoff: s.nab_max_backoff_s,
+                       mute_every: s.mute_ask_every_s },
             units: BTreeMap::new(),
             none: BTreeSet::new(),
             learning: HashMap::new(),
@@ -207,12 +216,18 @@ impl Reader {
                 failed(cfg, u, now, "no reply".into());
             }
             if u.inflight.is_none() && now >= u.next {
+                let mut all_muted = false;
                 if u.queue.is_empty() {
-                    u.queue = plan(&device, u, rec, &mut self.learning, holder.as_deref(), holder_busy);
+                    let p = plan(&device, u, rec, &mut self.learning, holder.as_deref(), holder_busy, now >= u.mute_next);
+                    if p.asked_muted {
+                        u.mute_next = now + cfg.mute_every;
+                    }
+                    (u.queue, u.muted, all_muted) = (p.queue, p.muted, p.all_muted);
                     u.changed = false;
                 }
                 if u.queue.is_empty() {
-                    u.next = now + 1.0; // waiting on another unit's lesson
+                    // waiting on another unit's lesson — or everything it reads is muted and not yet due
+                    u.next = now + if all_muted { cfg.active } else { 1.0 };
                     continue;
                 }
                 send(cfg, &device, u, rec, busy, now);
@@ -248,8 +263,14 @@ impl Reader {
                 // Answered SHORT: this unit hands back the stack before its last answers
                 // arrive. Ask its queries one at a time from now on.
                 let whole = Stack { name: item.name.clone(), q: item.q.clone(), fields: fields.clone() };
-                u.commands.retain(|c| c.q != item.q);
-                u.commands.extend(split(&whole));
+                if u.commands.iter().any(|c| c.q == item.q) {
+                    u.commands.retain(|c| c.q != item.q);
+                    u.commands.extend(split(&whole));
+                } else if let Some(at) = u.commands.iter().position(|c| c.name == item.name && c.fields.len() > 1) {
+                    // a stack shortened by a mute answered short: its whole stack, asked alone from now on
+                    let orig = u.commands.remove(at);
+                    u.commands.extend(split(&orig));
+                }
                 u.split += 1;
                 u.inflight = None;
                 u.queue.clear();
@@ -304,7 +325,7 @@ impl Reader {
                     };
                     (d.clone(), json!({"commands": u.commands.iter().map(|c| c.q.clone()).collect::<Vec<_>>(), "mode": u.mode,
                                        "every_s": every, "rounds": u.rounds, "reads": u.reads, "failures": u.failures,
-                                       "learned": u.learned, "last": u.when, "why": u.why}))
+                                       "learned": u.learned, "last": u.when, "why": u.why, "muted": u.muted}))
                 })
                 .collect(),
         )
@@ -325,32 +346,62 @@ fn verdicts(device: &str, rec: &Recorder) -> HashMap<String, bool> {
     out
 }
 
+/// One round, planned.
+struct Plan {
+    queue: VecDeque<Item>,
+    /// The muted fields are in it, each alone (their slow cadence came round).
+    asked_muted: bool,
+    /// How many fields are muted; and whether every one it would read is.
+    muted: usize,
+    all_muted: bool,
+}
+
 /// The next round: one unqualified query ALONE (learning, once per model), else
-/// the qualified stacks — a stack with a loser in it asks its winners one at a time.
-fn plan(device: &str, u: &Unit, rec: &Recorder, learning: &mut HashMap<String, String>, holder: Option<&str>, holder_busy: bool) -> VecDeque<Item> {
+/// the qualified stacks — a stack with a loser in it asks its winners one at a time;
+/// a muted field leaves its stack and is asked alone when `mute_due`.
+#[allow(clippy::too_many_arguments)]
+fn plan(device: &str, u: &Unit, rec: &Recorder, learning: &mut HashMap<String, String>, holder: Option<&str>, holder_busy: bool,
+        mute_due: bool) -> Plan {
+    let empty = |all_muted| Plan { queue: VecDeque::new(), asked_muted: false, muted: 0, all_muted };
     let v = verdicts(device, rec);
     let model = model_of(device);
     let unknown: Vec<Stack> = u.commands.iter().flat_map(split).filter(|p| !v.contains_key(&norm(&p.q))).collect();
     if let Some(first) = unknown.first() {
         if holder.is_some() && holder != Some(device) && holder_busy {
-            return VecDeque::new(); // another unit of this model is learning it right now
+            return empty(false); // another unit of this model is learning it right now
         }
         learning.insert(model, device.to_string());
-        return VecDeque::from([Item { name: first.name.clone(), q: first.q.clone(), ask: Ask::Lesson }]);
+        return Plan { queue: VecDeque::from([Item { name: first.name.clone(), q: first.q.clone(), ask: Ask::Lesson }]), ..empty(false) };
     }
     learning.remove(&model);
-    let mut queue = VecDeque::new();
+    let muted_leaves = rec.repeats.muted_of(device);
+    let is_muted = |x: &Stack| x.fields.first().map(|f| muted_leaves.contains(&format!("{READING}/{}/{}", x.name, f.0))).unwrap_or(false);
+    let single = |x: &Stack| Item { name: x.name.clone(), q: x.q.clone(), ask: Ask::Read(x.fields.clone()) };
+    let (mut queue, mut alone, mut good_n) = (VecDeque::new(), Vec::new(), 0usize);
     for c in &u.commands {
         let singles = split(c);
         let good: Vec<&Stack> = singles.iter().filter(|x| v.get(&norm(&x.q)) == Some(&true)).collect();
-        if good.len() == singles.len() {
+        good_n += good.len();
+        let (muted, live): (Vec<&Stack>, Vec<&Stack>) = good.iter().copied().partition(|x| is_muted(x));
+        alone.extend(muted.into_iter().map(single));
+        if good.len() == singles.len() && live.len() == singles.len() {
             queue.push_back(Item { name: c.name.clone(), q: c.q.clone(), ask: Ask::Read(c.fields.clone()) });
+        } else if good.len() == singles.len() && live.len() > 1 {
+            // muted fields out: the same stack, shorter — every query in it qualified alone
+            let q = live.iter().map(|x| x.q.as_str()).collect::<Vec<_>>().join(";");
+            queue.push_back(Item { name: c.name.clone(), q, ask: Ask::Read(live.iter().flat_map(|x| x.fields.clone()).collect()) });
         } else {
-            // the losers are never asked again
-            queue.extend(good.into_iter().map(|x| Item { name: x.name.clone(), q: x.q.clone(), ask: Ask::Read(x.fields.clone()) }));
+            // the losers are never asked again; one query left is asked alone
+            queue.extend(live.into_iter().map(single));
         }
     }
-    queue
+    let muted = alone.len();
+    let all_muted = muted > 0 && muted == good_n;
+    let asked_muted = mute_due && muted > 0;
+    if asked_muted {
+        queue.extend(alone); // each alone, after the round's stacks
+    }
+    Plan { queue, asked_muted, muted, all_muted }
 }
 
 fn send(cfg: &Cfg, device: &str, u: &mut Unit, rec: &mut Recorder, busy: &Busy, now: f64) {
@@ -538,6 +589,35 @@ mod tests {
         assert_eq!(r.units[A].commands.len(), 2);
         r.tick(&mut rec, &lib, &Busy::new(), 1.2);
         assert_eq!(last_write(&rec), ":MEAS:VOLT?");
+    }
+
+    #[test]
+    fn a_muted_field_leaves_its_stack_and_is_asked_alone_every_ten_minutes() {
+        let (mut r, mut rec, lib) = setup();
+        for q in [":MEAS:VOLT?", ":MEAS:CURR?"] {
+            rec.store.as_mut().unwrap().learn(A, q, true, None, 0.5);
+        }
+        r.tick(&mut rec, &lib, &Busy::new(), 1.0);
+        assert_eq!(last_write(&rec), "MEAS:VOLT?;:MEAS:CURR?");
+        answer(&mut r, &mut rec, A, json!({"command": "MEAS:VOLT?;:MEAS:CURR?", "raw": "+5.0;+0.0"}), 1.1);
+        rec.mute_command(format!(r#"{{"device":"{A}","leaf":"Reading/module_settings/amps","on":true}}"#).as_bytes(), false, 2.0);
+        r.tick(&mut rec, &lib, &Busy::new(), 10.0);
+        assert_eq!(last_write(&rec), ":MEAS:VOLT?", "the stack without the muted field");
+        answer(&mut r, &mut rec, A, json!({"command": ":MEAS:VOLT?", "raw": "+5.1"}), 10.1);
+        assert_eq!(last_write(&rec), ":MEAS:CURR?", "then the muted one alone, its first time");
+        answer(&mut r, &mut rec, A, json!({"command": ":MEAS:CURR?", "raw": "+0.0"}), 10.2);
+        assert_eq!(rec.rigs[A]["Reading/module_settings/amps"], LeafValue::scalar("+0.0", "A", ":MEAS:CURR?"));
+        r.tick(&mut rec, &lib, &Busy::new(), 20.0);
+        answer(&mut r, &mut rec, A, json!({"command": ":MEAS:VOLT?", "raw": "+5.2"}), 20.1);
+        assert_eq!(last_write(&rec), ":MEAS:VOLT?", "the muted one waits its ten minutes");
+        r.tick(&mut rec, &lib, &Busy::new(), 611.0);
+        answer(&mut r, &mut rec, A, json!({"command": ":MEAS:VOLT?", "raw": "+5.3"}), 611.1);
+        assert_eq!(last_write(&rec), ":MEAS:CURR?");
+        assert_eq!(r.status()[A]["muted"], 1);
+        rec.mute_command(format!(r#"{{"device":"{A}","leaf":"Reading/module_settings/amps","on":false}}"#).as_bytes(), false, 612.0);
+        answer(&mut r, &mut rec, A, json!({"command": ":MEAS:CURR?", "raw": "+0.0"}), 612.1);
+        r.tick(&mut rec, &lib, &Busy::new(), 700.0);
+        assert_eq!(last_write(&rec), "MEAS:VOLT?;:MEAS:CURR?", "unmuted: the whole stack again");
     }
 
     #[test]

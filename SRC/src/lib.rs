@@ -14,6 +14,7 @@
 //!   slots.rs      the contracts' capture-slot rule and state vocabulary, from the SDK tag
 //!   library.rs    the instrument library — every command comes from a model's file
 //!   recorder.rs   the recorder itself: reads, rigs, attention, screens, slots
+//!   repeats.rs    repeating readings: the suggestion, a person's mutes, the gate on storing
 //!   askers/       NAB ALL, READ ALWAYS, ROUND ROBIN, traces, screens
 //!   bench.rs      all of it as one thing, with the one-exchange-per-unit gate
 //!   main.rs       the broker session and the loop
@@ -23,6 +24,7 @@ pub mod bench;
 pub mod config;
 pub mod library;
 pub mod recorder;
+pub mod repeats;
 pub mod rig;
 pub mod slots;
 pub mod store;

@@ -30,6 +30,15 @@ pub const KILL_ROOT: &str = "APK.audio/System/Protocols/capture-recorder/incomin
 pub const FOCUS_FILTER: &str = "APK.audio/System/Protocols/capture-recorder/incoming/focus/+";
 pub const KILL_FILTER: &str = "APK.audio/System/Protocols/capture-recorder/incoming/kill/+";
 
+/// MUTE / UNMUTE one reading (src/repeats.rs): `{device, leaf, on, by, why}`, NOT retained —
+/// the recorder's `muted` table is what holds a mute across restarts, so a stale retained
+/// copy can never re-mute what a person unmuted since. A retained copy is ignored.
+pub const MUTE_TOPIC: &str = "APK.audio/System/Protocols/capture-recorder/incoming/mute";
+/// The recorder's own word on repeating and muted readings, RETAINED (src/repeats.rs):
+/// `{ts, repeat_count, proof_every_s, ask_every_s, repeating: [...], muted: [...]}` —
+/// what the Capture Timeline and the OS Recording page read; they ask nothing themselves.
+pub const REPEATS_TOPIC: &str = "APK.audio/System/Protocols/capture-recorder/incoming/repeats";
+
 /// Which control a topic is (`"focus"` / `"kill"`) and its device segment, else None.
 pub fn control_of(topic: &str) -> Option<(&'static str, String)> {
     for (name, root) in [("focus", FOCUS_ROOT), ("kill", KILL_ROOT)] {
@@ -163,6 +172,7 @@ mod tests {
         assert_eq!(control_of(&format!("{KILL_ROOT}/{seg}")), Some(("kill", seg.clone())));
         assert_eq!(control_of(&format!("{KILL_ROOT}/a/b")), None);
         assert_eq!(control_of(RECORD_TOPIC), None);
+        assert_eq!(control_of(MUTE_TOPIC), None);
         assert_eq!(control_device(&seg, br#"{"device":"visa/DMM/34401A/DevttyUSB0","on":true}"#), Some("visa/DMM/34401A/DevttyUSB0".into()));
         assert_eq!(control_device(&seg, br#"{"device":"visa/DMM/34401A/DevttyUSB0","on":false}"#), None);
         assert_eq!(control_device(&seg, b""), None, "an empty retained payload lets go");

@@ -30,6 +30,8 @@ CREATE TABLE IF NOT EXISTS selftests (hour TEXT NOT NULL, device TEXT NOT NULL, 
                                       PRIMARY KEY (device, hour));
 CREATE TABLE IF NOT EXISTS sessions (ts REAL NOT NULL, recording INTEGER NOT NULL, why TEXT);
 CREATE INDEX IF NOT EXISTS sessions_ts ON sessions (ts);
+CREATE TABLE IF NOT EXISTS muted (device TEXT NOT NULL, leaf TEXT NOT NULL, since REAL NOT NULL, why TEXT, by TEXT,
+                                  PRIMARY KEY (device, leaf));
 ";
 
 /// The database, or nothing (a recorder with no file still broadcasts).
@@ -245,6 +247,37 @@ impl Store {
         let at = self.agent_said("recorder").filter(|&s| s >= ts).unwrap_or(ts).min(now);
         self.session_edge(at, false, "the recorder ended while recording (its last status)");
         true
+    }
+
+    // -- muted: the readings a person muted (src/repeats.rs) — kept across restarts, never pruned
+
+    /// Committed at once: a person's press must survive a crash.
+    pub fn mute(&mut self, device: &str, leaf: &str, since: f64, why: &str, by: &str) {
+        self.begin();
+        let _ = self.db.execute("INSERT OR REPLACE INTO muted VALUES (?,?,?,?,?)", params![device, leaf, since, why, by]);
+        self.commit();
+    }
+
+    pub fn unmute(&mut self, device: &str, leaf: &str) {
+        self.begin();
+        let _ = self.db.execute("DELETE FROM muted WHERE device=? AND leaf=?", params![device, leaf]);
+        self.commit();
+    }
+
+    /// (device, leaf, since, why, by) of every muted reading.
+    pub fn mutes(&self) -> Vec<(String, String, f64, String, String)> {
+        let Ok(mut q) = self.db.prepare("SELECT device, leaf, since, COALESCE(why, ''), COALESCE(by, '') FROM muted ORDER BY device, leaf")
+        else { return Vec::new() };
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
+    /// The newest stored row of one (device, leaf): (value, ts) — what a muted reading last kept.
+    pub fn last_value(&self, device: &str, leaf: &str) -> Option<(Option<String>, f64)> {
+        self.db
+            .query_row("SELECT value, ts FROM reads WHERE device=? AND leaf=? ORDER BY ts DESC LIMIT 1",
+                       params![device, leaf], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional().ok().flatten()
     }
 
     /// This agent's status document, for WEB.OsApi's /api/os/captures.

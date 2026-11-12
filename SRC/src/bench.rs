@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 use crate::askers::{nabber::Nabber, reader::Reader, relay::Relay, round_robin::RoundRobin, shooter::Shooter, tracer::Tracer, Busy};
 use crate::library::Library;
 use crate::recorder::Recorder;
-use crate::topic::{control_device, control_of, is_unit, split_topic, RECORD_TOPIC, RELAY_TOPIC, SOURCE_FILTER};
+use crate::topic::{control_device, control_of, is_unit, split_topic, MUTE_TOPIC, RECORD_TOPIC, RELAY_TOPIC, SOURCE_FILTER};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Who {
@@ -143,6 +143,13 @@ impl Bench {
     pub fn feed(&mut self, topic: &str, payload: &[u8], retained: bool, now: f64) {
         if let Some((which, segment)) = control_of(topic) {
             self.control(which, segment, payload);
+            return;
+        }
+        if topic == MUTE_TOPIC {
+            // MUTE / UNMUTE one reading (src/repeats.rs): said back within a second
+            if self.rec.mute_command(payload, retained, now) {
+                self.say_soon = true;
+            }
             return;
         }
         if topic == RECORD_TOPIC {
@@ -348,6 +355,8 @@ impl Bench {
             // TRUST: units in a gap (dead or unproven) — nothing of theirs is kept until they answer
             "offline": self.rec.gap.iter().map(|(d, (since, why))| (d.clone(), json!({"since": since, "why": why}))).collect::<serde_json::Map<_, _>>(),
             "skipped": self.rec.killed.iter().map(|d| (d.clone(), json!("KILL: not asked by RECORD, NAB ALL, READ ALWAYS, ROUND ROBIN or traces, and nothing it says is kept, until K is let go"))).collect::<serde_json::Map<_, _>>(),
+            // REPEATING READINGS: the suggestion and the person's mutes (src/repeats.rs)
+            "repeats": self.rec.repeats.summary(),
             "screens": self.shooter.as_ref().map(Shooter::status),
             "nabs": self.nabber.as_ref().map(Nabber::status),
             "reading": self.reader.as_ref().map(Reader::status),
@@ -368,6 +377,7 @@ impl Bench {
 
     /// The status into the file, for WEB.OsApi to read.
     pub fn say_status(&mut self, now: f64) {
+        self.rec.say_repeats(now); // the retained summary and the problem records, when they changed
         let doc = self.status().to_string();
         if let Some(st) = &mut self.rec.store {
             st.say_status("recorder", now, &doc);

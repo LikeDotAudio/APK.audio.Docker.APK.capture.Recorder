@@ -89,6 +89,13 @@ struct Unit {
     why: Option<String>,
     late: HashMap<String, Vec<Cmd>>,
     strikes: HashMap<String, u32>,
+    /// The last answer to each command and how many times in a row it came back the same.
+    seen: HashMap<String, (String, u32)>,
+    /// Commands whose answer has held: no longer asked (see `settle`).
+    settled: BTreeSet<String>,
+    /// Somebody set something on this unit: every settled command is asked again once.
+    dirty: bool,
+    settled_at: f64,
 }
 
 struct Cfg {
@@ -100,6 +107,8 @@ struct Cfg {
     indefinite: Regex,
     overrides: BTreeMap<String, String>,
     unverified: bool,
+    settle_after: u32,
+    settled_every: f64,
 }
 
 pub struct Nabber {
@@ -120,6 +129,8 @@ impl Nabber {
                 indefinite: s.nab_indefinite.clone(),
                 overrides: s.nab_devices.clone(),
                 unverified: s.nab_unverified,
+                settle_after: s.nab_settle_after.max(1),
+                settled_every: s.nab_settled_every_s,
             },
             units: BTreeMap::new(),
             none: BTreeSet::new(),
@@ -172,7 +183,7 @@ impl Nabber {
             }
             if u.inflight.is_none() && now >= u.next {
                 if u.chunks.is_empty() {
-                    plan(cfg, u);
+                    plan(cfg, u, now);
                 }
                 send(cfg, device, u, rec, busy, now);
             }
@@ -184,6 +195,11 @@ impl Nabber {
         let cfg = &self.cfg;
         let Some(u) = self.units.get_mut(device) else { return false };
         let command = echoed(env);
+        // Anybody's SET on this unit (no '?' anywhere in it) may have moved a setting:
+        // the settled ones are asked again, once, on the next round.
+        if !command.trim().is_empty() && !command.contains('?') {
+            u.dirty = true;
+        }
         if u.inflight.as_ref().map(|i| i.0 != command).unwrap_or(true) {
             let Some(chunk) = u.late.remove(&command) else { return false };
             // the answer to one we stopped waiting for: still learn from it (a serial
@@ -216,6 +232,9 @@ impl Nabber {
                         "good": u.known.values().filter(|ok| **ok).count(),
                         "not_on_this_unit": lost,
                         "learning": u.commands.iter().filter(|c| !u.known.contains_key(&c.q)).count(),
+                        // asked once and holding: left out of the rounds until a set or a return
+                        "settled": u.settled.len(),
+                        "asking": u.commands.iter().filter(|c| u.known.get(&c.q) == Some(&true) && !u.settled.contains(&c.q)).count(),
                         "every_s": every, "nabs": u.nabs, "failures": u.failures, "last": u.last, "why": u.why,
                     }))
                 })
@@ -225,14 +244,19 @@ impl Nabber {
 }
 
 /// The next round: the commands not yet learned, alone; else the known-good ones, stacked.
-fn plan(cfg: &Cfg, u: &mut Unit) {
+fn plan(cfg: &Cfg, u: &mut Unit, now: f64) {
     u.round.clear();
     let unknown: Vec<Cmd> = u.commands.iter().filter(|c| !u.known.contains_key(&c.q)).cloned().collect();
     if !unknown.is_empty() {
         u.chunks = unknown.into_iter().map(|c| vec![c]).collect();
         return;
     }
-    let good: Vec<&Cmd> = u.commands.iter().filter(|c| u.known.get(&c.q) == Some(&true)).collect();
+    if u.dirty || (cfg.settled_every > 0.0 && !u.settled.is_empty() && now - u.settled_at >= cfg.settled_every) {
+        u.settled.clear();
+        u.dirty = false;
+    }
+    let good: Vec<&Cmd> = u.commands.iter()
+        .filter(|c| u.known.get(&c.q) == Some(&true) && !u.settled.contains(&c.q)).collect();
     // Indefinite answers LAST: one may only end a compound query.
     let (ind, def): (Vec<&Cmd>, Vec<&Cmd>) = good.into_iter().partition(|c| cfg.indefinite.is_match(&c.q));
     let (mut chunk, mut chunks, mut size) = (Vec::new(), VecDeque::new(), 0usize);
@@ -270,6 +294,22 @@ fn send(cfg: &Cfg, device: &str, u: &mut Unit, rec: &mut Recorder, busy: &Busy, 
     u.sent = now;
 }
 
+/// The same answer `settle_after` times in a row settles a command (asked again only on a
+/// set, a return from quiet, or the slow refresh); a different answer unsettles it.
+fn settle(cfg: &Cfg, u: &mut Unit, q: &str, value: &str, now: f64) {
+    let v = value.trim().to_string();
+    let e = u.seen.entry(q.to_string()).or_insert_with(|| (String::new(), 0));
+    if e.1 > 0 && e.0 == v {
+        e.1 += 1;
+    } else {
+        *e = (v, 1);
+        u.settled.remove(q);
+    }
+    if e.1 >= cfg.settle_after && u.settled.insert(q.to_string()) {
+        u.settled_at = now;
+    }
+}
+
 fn learn(device: &str, u: &mut Unit, rec: &mut Recorder, q: &str, ok: bool, why: Option<String>, now: f64) {
     u.known.insert(q.to_string(), ok);
     if let Some(st) = &mut rec.store {
@@ -286,11 +326,15 @@ fn answered(cfg: &Cfg, device: &str, u: &mut Unit, rec: &mut Recorder, busy: &Bu
         _ => None,
     };
     if let Some(a) = answers.as_ref().filter(|a| a.len() == chunk.len()) {
+        if u.in_row > 0 {
+            u.settled.clear(); // back after going quiet: what it holds may have changed
+        }
         u.in_row = 0;
         for (c, value) in chunk.iter().zip(a) {
             if chunk.len() == 1 && !u.known.contains_key(&c.q) {
                 learn(device, u, rec, &c.q, true, None, now);
             }
+            settle(cfg, u, &c.q, value, now);
             u.round.insert(format!("Nab/{}", c.name), LeafValue::scalar(value.trim_matches('"'), &c.unit, &c.q));
         }
     } else {
@@ -429,6 +473,32 @@ mod tests {
         assert_eq!(rig["Nab/Get_Range"], LeafValue::scalar("+1.0E+01", "V", ":VOLT:RANG?"));
         n.tick(&mut rec, &lib, &Busy::new(), 20.0);
         assert_eq!(last_write(&rec), ":FUNC?;:VOLT:RANG?;*IDN?", "indefinite last");
+    }
+
+    #[test]
+    fn a_setting_that_holds_is_asked_once_and_again_only_after_a_set() {
+        // owner 2026-11-11: settings once at the beginning; the rounds are for measurements
+        let (mut n, mut rec, lib) = setup();
+        let writes = |rec: &Recorder| rec.out.iter().filter(|o| o.topic.ends_with("/Write")).count();
+        n.tick(&mut rec, &lib, &Busy::new(), 1.0);
+        reply(&mut n, &mut rec, json!({"command": ":FUNC?", "raw": "\"VOLT\""}), 1.1);
+        reply(&mut n, &mut rec, json!({"command": ":VOLT:RANG?", "raw": "+1.0E+01"}), 1.2);
+        reply(&mut n, &mut rec, json!({"command": "*IDN?", "raw": "\"HP,34401A,0,1\""}), 1.3);
+        n.tick(&mut rec, &lib, &Busy::new(), 20.0); // the same answers again: settled
+        reply(&mut n, &mut rec, json!({"command": ":FUNC?;:VOLT:RANG?;*IDN?", "raw": "\"VOLT\";+1.0E+01;\"HP,34401A,0,1\""}), 20.1);
+        let before = writes(&rec);
+        n.tick(&mut rec, &lib, &Busy::new(), 40.0);
+        n.tick(&mut rec, &lib, &Busy::new(), 60.0);
+        assert_eq!(writes(&rec), before, "a settled unit is not asked its settings again");
+        assert_eq!(n.status()[DEV]["settled"], 3);
+        // somebody sets the range: asked again, once
+        reply(&mut n, &mut rec, json!({"command": "VOLT:RANG 100", "done": true}), 61.0);
+        n.tick(&mut rec, &lib, &Busy::new(), 80.0);
+        assert_eq!(last_write(&rec), ":FUNC?;:VOLT:RANG?;*IDN?");
+        // the range changed: it stays asked until it holds again, the others settle at once
+        reply(&mut n, &mut rec, json!({"command": ":FUNC?;:VOLT:RANG?;*IDN?", "raw": "\"VOLT\";+1.0E+02;\"HP,34401A,0,1\""}), 80.1);
+        n.tick(&mut rec, &lib, &Busy::new(), 100.0);
+        assert_eq!(last_write(&rec), ":VOLT:RANG?");
     }
 
     #[test]

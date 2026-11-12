@@ -5,18 +5,32 @@
 //! One thread owns all of it (main.rs), so the per-unit gate — one exchange
 //! in flight per unit across every asker — is a plain set computed before each
 //! asker runs, not a lock.
+//!
+//! F (FOCUS) and K (KILL) — the Capture Timeline's two buttons beside a track's
+//! name (owner, 2026-11-12), retained per unit on topic::FOCUS_ROOT / KILL_ROOT:
+//!   FOCUS  the unit's reads (READ ALWAYS, ROUND ROBIN) back to back: the moment
+//!          one answers, the next goes — still through the same gate, so one
+//!          exchange in flight; the relay still first; an asker whose own turn
+//!          has come (NAB ALL every nab_every_s, a trace) goes before the focus,
+//!          and the asker that just answered goes last, so the two readers take
+//!          turns. A unit backing off keeps its wait. Pressing F IS asking: a
+//!          focused unit is read even while STOPped (nothing else is).
+//!   KILL   the unit is in every asker's busy set (nothing of the recorder's own
+//!          is sent) and the recorder keeps nothing it says (Recorder::killed),
+//!          until K is let go. The relay still serves a person's own write. The
+//!          status says so (`killed`, `skipped`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Value};
 
 use crate::askers::{nabber::Nabber, reader::Reader, relay::Relay, round_robin::RoundRobin, shooter::Shooter, tracer::Tracer, Busy};
 use crate::library::Library;
 use crate::recorder::Recorder;
-use crate::topic::{split_topic, RECORD_TOPIC, RELAY_TOPIC, SOURCE_FILTER};
+use crate::topic::{control_device, control_of, is_unit, split_topic, RECORD_TOPIC, RELAY_TOPIC, SOURCE_FILTER};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Who {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Who {
     Nab,
     Shoot,
     Read,
@@ -38,6 +52,12 @@ pub struct Bench {
     pub started: f64,
     /// RECORD / STOP — the askers run only while this is on (topic::RECORD_TOPIC). Starts stopped.
     pub recording: bool,
+    /// F: capture segment -> unit key, as the retained FOCUS topics say.
+    pub focus: BTreeMap<String, String>,
+    /// K: capture segment -> unit key (mirrored into `rec.killed`).
+    pub kill: BTreeMap<String, String>,
+    /// A control changed: say the status at the next tick, not in status_every_s.
+    pub say_soon: bool,
 }
 
 impl Bench {
@@ -55,6 +75,9 @@ impl Bench {
             lib,
             started: now,
             recording: false,
+            focus: BTreeMap::new(),
+            kill: BTreeMap::new(),
+            say_soon: false,
         }
     }
 
@@ -79,12 +102,42 @@ impl Bench {
         if me != Who::Relay {
             out.extend(self.relay.inflight().cloned());
             out.extend(self.relay.waiting().cloned()); // first in line: the askers yield to it
+            out.extend(self.rec.killed.iter().cloned()); // KILLed: none of the recorder's own asks
         }
         out
     }
 
+    /// Whether this unit is FOCUSed (and not KILLed: kill wins).
+    pub fn focused(&self, device: &str) -> bool {
+        self.focus.values().any(|d| d == device) && !self.rec.killed.contains(device)
+    }
+
+    /// A retained FOCUS / KILL message.
+    fn control(&mut self, which: &str, segment: String, payload: &[u8]) {
+        let device = control_device(&segment, payload);
+        let map = if which == "focus" { &mut self.focus } else { &mut self.kill };
+        let was = map.get(&segment).cloned();
+        match &device {
+            Some(d) => { map.insert(segment, d.clone()); }
+            None => { map.remove(&segment); }
+        }
+        if was == device {
+            return;
+        }
+        let who = device.clone().or(was).unwrap_or_default();
+        println!("   {} [capture-recorder] {} {who}", if which == "focus" { "🔦" } else { "⛔" },
+                 match (which, device.is_some()) { ("focus", true) => "FOCUS", ("focus", false) => "focus let go:",
+                                                    (_, true) => "KILL (not asked, not kept):", _ => "kill let go:" });
+        self.rec.killed = self.kill.values().cloned().collect();
+        self.say_soon = true;
+    }
+
     /// One message off the bus.
     pub fn feed(&mut self, topic: &str, payload: &[u8], retained: bool, now: f64) {
+        if let Some((which, segment)) = control_of(topic) {
+            self.control(which, segment, payload);
+            return;
+        }
         if topic == RECORD_TOPIC {
             let on = crate::topic::record_on(payload);
             if on != self.recording {
@@ -109,22 +162,38 @@ impl Bench {
                 self.relay.reply(&device, &env); // watched, not taken: whoever asked hears it too
             }
         }
-        self.feed_device(&device, &leaf, payload, retained, now);
+        let answered = self.feed_device(&device, &leaf, payload, retained, now);
         if is_reply {
             // an exchange ended on this unit: the relay's next request may go now
             let busy = self.busy(Who::Relay);
             self.relay.pump(&device, &mut self.rec, &busy, now);
+            // FOCUS: and the unit's next read straight away, not at the next tick
+            if self.focused(&device) {
+                self.hurry(&device, now);
+                self.ask(now, answered);
+            }
         }
     }
 
-    fn feed_device(&mut self, device: &str, leaf: &str, payload: &[u8], retained: bool, now: f64) {
+    /// FOCUS: the unit's readers are due now (each keeps its own backoff).
+    fn hurry(&mut self, device: &str, now: f64) {
+        if let Some(r) = &mut self.reader {
+            r.hurry(device, now);
+        }
+        if let Some(r) = &mut self.rounder {
+            r.hurry(device, now);
+        }
+    }
+
+    /// Which asker claimed a /Reply (None: nobody's — a page's, a relayed write's).
+    fn feed_device(&mut self, device: &str, leaf: &str, payload: &[u8], retained: bool, now: f64) -> Option<Who> {
         let (device, leaf) = (device.to_string(), leaf.to_string());
         let mut payload = payload.to_vec();
         let mut reply = None;
         if leaf == "Reply" && !payload.is_empty() && !retained {
             if let Some(t) = &mut self.tracer {
                 if t.claims(&device, &payload, now, &mut self.rec) {
-                    return; // a trace transfer: it landed as a Trace/<channel> leaf, not as a picture
+                    return Some(Who::Trace); // a trace transfer: it landed as a Trace/<channel> leaf, not as a picture
                 }
             }
             let (env, p) = self.rec.picture(now, &device, payload);
@@ -133,18 +202,18 @@ impl Bench {
                 let busy = self.busy(Who::Nab);
                 if let Some(n) = &mut self.nabber {
                     if n.reply(&device, env, now, &mut self.rec, &busy) {
-                        return; // a NAB ALL answer: it landed as Nab/<command> leaves
+                        return Some(Who::Nab); // a NAB ALL answer: it landed as Nab/<command> leaves
                     }
                 }
                 let busy = self.busy(Who::Read);
                 if let Some(r) = &mut self.reader {
                     if r.reply(&device, env, now, &mut self.rec, &busy) {
-                        return; // a READ ALWAYS answer: Reading/<endpoint>/<field> leaves
+                        return Some(Who::Read); // a READ ALWAYS answer: Reading/<endpoint>/<field> leaves
                     }
                 }
                 if let Some(r) = &mut self.rounder {
                     if r.reply(&device, env, now, &mut self.rec) {
-                        return; // a ROUND ROBIN answer: Reading/RoundRobin/<function>
+                        return Some(Who::Round); // a ROUND ROBIN answer: Reading/RoundRobin/<function>
                     }
                 }
             }
@@ -153,7 +222,9 @@ impl Bench {
         self.rec.ingest(now, &device, &leaf, &payload, retained);
         if let (Some(env), Some(s)) = (&reply, &mut self.shooter) {
             s.reply(&device, env, now);
+            return Some(Who::Shoot);
         }
+        None
     }
 
     /// Every asker, once a second.
@@ -161,28 +232,42 @@ impl Bench {
         // a person's or another program's write first, ahead of the recorder's next round
         let busy = self.busy(Who::Relay);
         self.relay.tick(&mut self.rec, &busy, now);
-        if !self.recording {
+        let focused: Vec<String> = self.focus.values().filter(|d| self.focused(d)).cloned().collect();
+        for d in &focused {
+            self.hurry(d, now);
+        }
+        if !self.recording && focused.is_empty() {
             return; // STOPPED: nothing of the recorder's own goes out
         }
-        let busy = self.busy(Who::Shoot);
-        if let Some(a) = &mut self.shooter {
-            a.tick(&mut self.rec, &self.lib, &busy, now);
+        self.ask(now, None);
+    }
+
+    /// Every asker in turn, each behind the gate. `last`: the asker that just
+    /// answered goes last, so a FOCUSed unit's readers take turns and an asker
+    /// whose own time has come is never starved by the focus.
+    fn ask(&mut self, now: f64, last: Option<Who>) {
+        let mut order = vec![Who::Shoot, Who::Nab, Who::Read, Who::Round, Who::Trace];
+        if let Some(l) = last {
+            order.retain(|w| *w != l);
+            order.push(l);
         }
-        let busy = self.busy(Who::Nab);
-        if let Some(a) = &mut self.nabber {
-            a.tick(&mut self.rec, &self.lib, &busy, now);
-        }
-        let busy = self.busy(Who::Read);
-        if let Some(a) = &mut self.reader {
-            a.tick(&mut self.rec, &self.lib, &busy, now);
-        }
-        let busy = self.busy(Who::Round);
-        if let Some(a) = &mut self.rounder {
-            a.tick(&mut self.rec, &self.lib, &busy, now);
-        }
-        let busy = self.busy(Who::Trace);
-        if let Some(a) = &mut self.tracer {
-            a.tick(&mut self.rec, &self.lib, &busy, now);
+        for who in order {
+            // STOPPED: only a FOCUSed unit's readers run, and only for it
+            if !self.recording && !matches!(who, Who::Read | Who::Round) {
+                continue;
+            }
+            let mut busy = self.busy(who);
+            if !self.recording {
+                busy.extend(self.rec.rigs.keys().filter(|d| is_unit(d) && !self.focused(d)).cloned());
+            }
+            match who {
+                Who::Shoot => if let Some(a) = &mut self.shooter { a.tick(&mut self.rec, &self.lib, &busy, now) },
+                Who::Nab => if let Some(a) = &mut self.nabber { a.tick(&mut self.rec, &self.lib, &busy, now) },
+                Who::Read => if let Some(a) = &mut self.reader { a.tick(&mut self.rec, &self.lib, &busy, now) },
+                Who::Round => if let Some(a) = &mut self.rounder { a.tick(&mut self.rec, &self.lib, &busy, now) },
+                Who::Trace => if let Some(a) = &mut self.tracer { a.tick(&mut self.rec, &self.lib, &busy, now) },
+                Who::Relay => {}
+            }
         }
     }
 
@@ -192,6 +277,10 @@ impl Bench {
         json!({
             "agent": {"name": "CAPTURE.Recorder", "version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(), "started": self.started},
             "recording": self.recording,
+            // F / K as the recorder honours them (the retained topics are the request)
+            "focus": self.focus.values().collect::<BTreeSet<_>>(),
+            "killed": self.rec.killed,
+            "skipped": self.rec.killed.iter().map(|d| (d.clone(), json!("KILL: not asked by RECORD, NAB ALL, READ ALWAYS, ROUND ROBIN or traces, and nothing it says is kept, until K is let go"))).collect::<serde_json::Map<_, _>>(),
             "screens": self.shooter.as_ref().map(Shooter::status),
             "nabs": self.nabber.as_ref().map(Nabber::status),
             "reading": self.reader.as_ref().map(Reader::status),
@@ -424,6 +513,151 @@ mod tests {
         // no id: no trace, the command goes bare
         b.feed(crate::topic::RELAY_TOPIC, json!({"device": DEV, "command": "*IDN?", "trace": true}).to_string().as_bytes(), false, 1.2);
         assert_eq!(writes(&b).last().unwrap(), "*IDN?");
+    }
+
+    // ------------------------------------------------------------- F (FOCUS) and K (KILL)
+
+    fn control(b: &mut Bench, root: &str, on: bool, now: f64) {
+        let topic = format!("{root}/{}", crate::topic::capture_segment(DEV));
+        let body = if on { json!({"device": DEV, "on": true, "by": "capture-timeline"}).to_string().into_bytes() } else { Vec::new() };
+        b.feed(&topic, &body, true, now);
+    }
+
+    fn online(b: &mut Bench) {
+        b.feed(&format!("{PROTOCOLS_ROOT}/visa/Device/DMM/34401A/Dev7/status"), b"online", false, 0.5);
+    }
+
+    fn read_reply(b: &mut Bench, value: &str, now: f64) {
+        b.feed(&format!("{PROTOCOLS_ROOT}/visa/Device/DMM/34401A/Dev7/Reply"), json!({"command": "READ?", "raw": value}).to_string().as_bytes(), false, now);
+    }
+
+    fn reads_rows(b: &Bench) -> i64 {
+        b.rec.store.as_ref().unwrap().db.query_row("SELECT COUNT(*) FROM reads WHERE device=?", [DEV], |r| r.get(0)).unwrap()
+    }
+
+    /// A qualified meter, READ ALWAYS alone (NAB ALL off unless a test turns it on).
+    fn reading_bench() -> Bench {
+        let mut b = bench();
+        b.nabber = None;
+        b.rec.store.as_mut().unwrap().learn(DEV, ":READ?", true, None, 0.0);
+        online(&mut b);
+        b
+    }
+
+    /// FOCUS: the moment a read answers the next goes — not after read_active_every_s —
+    /// and never two at once; let go, the unit is back on its own cadence.
+    #[test]
+    fn focus_reads_back_to_back_one_in_flight_and_letting_go_restores_the_cadence() {
+        let mut b = reading_bench();
+        control(&mut b, crate::topic::FOCUS_ROOT, true, 0.6);
+        assert!(b.focused(DEV));
+        b.tick(1.0);
+        assert_eq!(writes(&b), vec!["READ?"]);
+        b.tick(1.5);
+        assert_eq!(writes(&b).len(), 1, "one in flight: nothing more until it answers");
+        read_reply(&mut b, "+1.0", 1.1);
+        assert_eq!(writes(&b).len(), 2, "answered: the next read at once, before the next tick");
+        read_reply(&mut b, "+1.1", 1.2);
+        read_reply(&mut b, "+1.2", 1.3);
+        assert_eq!(writes(&b).len(), 4);
+        assert!(b.rec.rigs[DEV].contains_key("Reading/meter_reading/value"));
+        control(&mut b, crate::topic::FOCUS_ROOT, false, 1.35);
+        assert!(!b.focused(DEV));
+        read_reply(&mut b, "+1.3", 1.4);
+        b.tick(2.0);
+        b.tick(3.0);
+        assert_eq!(writes(&b).len(), 4, "let go: read_active_every_s again");
+        b.tick(6.5);
+        assert_eq!(writes(&b).len(), 5);
+    }
+
+    /// FOCUS never starves another asker past its own rule: NAB ALL's turn
+    /// (nab_every_s) comes and it goes before the next focused read.
+    #[test]
+    fn focus_yields_to_an_asker_whose_turn_has_come() {
+        let mut b = bench();
+        b.reader = Some(crate::askers::reader::Reader::new(&b.rec.s));
+        b.rec.store.as_mut().unwrap().learn(DEV, ":READ?", true, None, 0.0);
+        b.rec.store.as_mut().unwrap().learn(DEV, ":FUNC?", true, None, 0.0);
+        online(&mut b);
+        control(&mut b, crate::topic::FOCUS_ROOT, true, 0.6);
+        b.tick(1.0);
+        let first = writes(&b)[0].clone();
+        assert_eq!(first, ":FUNC?", "NAB ALL was due first: {:?}", writes(&b));
+        b.feed(&format!("{PROTOCOLS_ROOT}/visa/Device/DMM/34401A/Dev7/Reply"), br#"{"command": ":FUNC?", "raw": "\"VOLT\""}"#, false, 1.1);
+        assert_eq!(writes(&b).last().unwrap(), "READ?", "then the focused read at once");
+        let mut t = 1.2;
+        let mut n = 0;
+        while t < 13.0 {
+            if writes(&b).last().unwrap() == "READ?" { read_reply(&mut b, &format!("+{n}"), t); } else {
+                b.feed(&format!("{PROTOCOLS_ROOT}/visa/Device/DMM/34401A/Dev7/Reply"), json!({"command": ":FUNC?", "raw": format!("\"V{n}\"")}).to_string().as_bytes(), false, t);
+            }
+            n += 1;
+            t += 0.25;
+        }
+        let w = writes(&b);
+        assert!(w.iter().filter(|q| *q == "READ?").count() > 30, "back to back: {}", w.len());
+        assert!(w.iter().skip(1).any(|q| q == ":FUNC?"), "NAB ALL had its turn within nab_every_s");
+        let pairs = w.windows(2).filter(|p| p[0] == ":FUNC?" && p[1] == ":FUNC?").count();
+        assert_eq!(pairs, 0, "and the focus came straight back after it");
+    }
+
+    /// Pressing F is asking: STOPped, a focused unit is still read, nothing else is.
+    #[test]
+    fn stopped_a_focused_unit_is_read_and_nothing_else() {
+        let mut b = reading_bench();
+        b.recording = false;
+        b.tick(1.0);
+        assert!(writes(&b).is_empty());
+        control(&mut b, crate::topic::FOCUS_ROOT, true, 1.5);
+        b.tick(2.0);
+        assert_eq!(writes(&b), vec!["READ?"]);
+    }
+
+    /// KILL: nothing asked, nothing kept, the status says so — and the relay still
+    /// serves a person's own write. Let go, it is read and recorded again.
+    #[test]
+    fn kill_stops_asking_and_keeping_and_says_so_until_let_go() {
+        let mut b = reading_bench();
+        control(&mut b, crate::topic::KILL_ROOT, true, 0.6);
+        let before = reads_rows(&b);
+        b.tick(1.0);
+        b.tick(10.0);
+        assert!(writes(&b).is_empty(), "{:?}", writes(&b));
+        b.feed(&format!("{PROTOCOLS_ROOT}/visa/Device/DMM/34401A/Dev7/Reading/volts"), b"1.0", false, 10.1);
+        assert_eq!(reads_rows(&b), before, "nothing it says is kept");
+        assert!(!b.rec.rigs.get(DEV).map(|r| r.contains_key("Reading/volts")).unwrap_or(false));
+        let st = b.status();
+        assert_eq!(st["killed"], json!([DEV]));
+        assert!(st["skipped"][DEV].as_str().unwrap().contains("KILL"));
+        assert!(b.say_soon, "the change is said at the next tick");
+        b.feed(RELAY_TOPIC, format!(r#"{{"device":"{DEV}","command":"*IDN?","by":"page"}}"#).as_bytes(), false, 10.2);
+        assert_eq!(writes(&b), vec!["*IDN?"], "a person's own write still goes");
+        b.feed(&format!("{PROTOCOLS_ROOT}/visa/Device/DMM/34401A/Dev7/Reply"), br#"{"command": "*IDN?", "raw": "HP"}"#, false, 10.3);
+        control(&mut b, crate::topic::KILL_ROOT, false, 10.4);
+        assert!(b.status()["killed"].as_array().unwrap().is_empty());
+        b.tick(11.0);
+        assert_eq!(writes(&b).last().unwrap(), "READ?", "let go: asked again");
+        read_reply(&mut b, "+2.0", 11.1);
+        assert!(b.rec.rigs[DEV].contains_key("Reading/meter_reading/value"), "and kept again");
+    }
+
+    /// K pressed with a read in flight: its answer is not kept, nothing follows it,
+    /// and K wins over F.
+    #[test]
+    fn kill_drops_the_answer_in_flight_and_wins_over_focus() {
+        let mut b = reading_bench();
+        control(&mut b, crate::topic::FOCUS_ROOT, true, 0.6);
+        b.tick(1.0);
+        assert_eq!(writes(&b), vec!["READ?"]);
+        control(&mut b, crate::topic::KILL_ROOT, true, 1.05);
+        assert!(!b.focused(DEV));
+        read_reply(&mut b, "+9.9", 1.1);
+        assert_eq!(writes(&b).len(), 1, "no next read");
+        assert!(!b.rec.rigs.get(DEV).map(|r| r.contains_key("Reading/meter_reading/value")).unwrap_or(false));
+        b.tick(2.0);
+        b.tick(40.0);
+        assert_eq!(writes(&b).len(), 1);
     }
 
     #[test]

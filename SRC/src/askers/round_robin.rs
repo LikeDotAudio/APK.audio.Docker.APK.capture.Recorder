@@ -177,6 +177,17 @@ impl RoundRobin {
         u.i += 1;
     }
 
+    /// FOCUS: this unit's next function is due now, not after `round_robin_every_s`.
+    /// A unit backing off after a silence keeps its wait. True when it is due now.
+    pub fn hurry(&mut self, device: &str, now: f64) -> bool {
+        let Some(u) = self.units.get_mut(device) else { return false };
+        if u.inflight.is_some() || u.backoff > 0.0 || u.cycle.is_empty() {
+            return false;
+        }
+        u.next = u.next.min(now);
+        true
+    }
+
     pub fn tick(&mut self, rec: &mut Recorder, lib: &Library, busy: &Busy, now: f64) {
         let seen: Vec<String> = rec.rigs.keys().filter(|d| self.wants(d)).cloned().collect();
         for device in seen {

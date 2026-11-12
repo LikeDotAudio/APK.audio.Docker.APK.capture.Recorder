@@ -16,6 +16,43 @@ pub const RELAY_TOPIC: &str = apkaudio_contracts::capture_rule::UNIT_GATE_TOPIC;
 /// no asker of the recorder's own sends a thing; the relay still serves everyone else.
 pub const RECORD_TOPIC: &str = "APK.audio/System/Protocols/capture-recorder/incoming/record";
 
+/// F (FOCUS) and K (KILL), one retained topic per device: `<root>/<capture segment>`
+/// (owner, 2026-11-12, the Capture Timeline's two buttons beside a track's name).
+/// The payload names the device (`{"device": "visa/DMM/34401A/DevttyUSB0", "on": true}`),
+/// because a capture segment cannot be turned back into its key; an empty retained
+/// payload (or `"on": false`) lets go. Retained, so every page and a restarted recorder agree.
+///   FOCUS  that unit's reads (READ ALWAYS, ROUND ROBIN) back to back, still one exchange
+///          in flight, still behind the relay and any asker whose own turn has come.
+///   KILL   nothing of the recorder's own is asked of it and nothing it says is kept,
+///          until let go. The relay still serves a person's own write.
+pub const FOCUS_ROOT: &str = "APK.audio/System/Protocols/capture-recorder/incoming/focus";
+pub const KILL_ROOT: &str = "APK.audio/System/Protocols/capture-recorder/incoming/kill";
+pub const FOCUS_FILTER: &str = "APK.audio/System/Protocols/capture-recorder/incoming/focus/+";
+pub const KILL_FILTER: &str = "APK.audio/System/Protocols/capture-recorder/incoming/kill/+";
+
+/// Which control a topic is (`"focus"` / `"kill"`) and its device segment, else None.
+pub fn control_of(topic: &str) -> Option<(&'static str, String)> {
+    for (name, root) in [("focus", FOCUS_ROOT), ("kill", KILL_ROOT)] {
+        if let Some(seg) = topic.strip_prefix(root).and_then(|r| r.strip_prefix('/')) {
+            if !seg.is_empty() && !seg.contains('/') {
+                return Some((name, seg.to_string()));
+            }
+        }
+    }
+    None
+}
+
+/// A control payload: `Some(device)` when it says on (and names a unit whose segment is
+/// this topic's), `None` when it lets go. Anything unreadable lets go: off is safe.
+pub fn control_device(segment: &str, payload: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(payload).ok()?;
+    if !v.get("on").and_then(serde_json::Value::as_bool).unwrap_or(false) {
+        return None;
+    }
+    let device = v.get("device").and_then(serde_json::Value::as_str)?.trim().to_string();
+    (!device.is_empty() && capture_segment(&device) == segment).then_some(device)
+}
+
 /// Whether a RECORD_TOPIC payload says record. Anything unreadable is STOP: off is safe.
 pub fn record_on(payload: &[u8]) -> bool {
     let text = String::from_utf8_lossy(payload);
@@ -117,6 +154,19 @@ mod tests {
     fn outside_the_device_tree_is_not_recorded() {
         assert_eq!(split_topic(&t("visa/incoming/api")), None);
         assert_eq!(split_topic("APK.audio/System/Captures/Rig/x"), None);
+    }
+
+    #[test]
+    fn a_control_topic_names_its_device_and_only_an_on_payload_holds_it() {
+        let seg = capture_segment("visa/DMM/34401A/DevttyUSB0");
+        assert_eq!(control_of(&format!("{FOCUS_ROOT}/{seg}")), Some(("focus", seg.clone())));
+        assert_eq!(control_of(&format!("{KILL_ROOT}/{seg}")), Some(("kill", seg.clone())));
+        assert_eq!(control_of(&format!("{KILL_ROOT}/a/b")), None);
+        assert_eq!(control_of(RECORD_TOPIC), None);
+        assert_eq!(control_device(&seg, br#"{"device":"visa/DMM/34401A/DevttyUSB0","on":true}"#), Some("visa/DMM/34401A/DevttyUSB0".into()));
+        assert_eq!(control_device(&seg, br#"{"device":"visa/DMM/34401A/DevttyUSB0","on":false}"#), None);
+        assert_eq!(control_device(&seg, b""), None, "an empty retained payload lets go");
+        assert_eq!(control_device(&seg, br#"{"device":"visa/LCR/4263A/Dev711","on":true}"#), None, "not this topic's unit");
     }
 
     #[test]

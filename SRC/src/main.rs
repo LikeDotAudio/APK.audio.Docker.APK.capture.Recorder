@@ -23,7 +23,7 @@ use apkaudio_capture_recorder::config::{Settings, Source};
 use apkaudio_capture_recorder::library::Library;
 use apkaudio_capture_recorder::recorder::Recorder;
 use apkaudio_capture_recorder::store::Store;
-use apkaudio_capture_recorder::topic::{RECORD_TOPIC, RELAY_TOPIC, SOURCE_FILTER};
+use apkaudio_capture_recorder::topic::{FOCUS_FILTER, KILL_FILTER, RECORD_TOPIC, RELAY_TOPIC, SOURCE_FILTER};
 use rumqttc::{Event, Packet, QoS};
 
 const AGENT: &str = "capture-recorder";
@@ -124,6 +124,8 @@ fn main() {
                             let _ = client.try_subscribe(SOURCE_FILTER, QoS::AtMostOnce);
                             let _ = client.try_subscribe(RELAY_TOPIC, QoS::AtLeastOnce);
                             let _ = client.try_subscribe(RECORD_TOPIC, QoS::AtLeastOnce);
+                            let _ = client.try_subscribe(FOCUS_FILTER, QoS::AtLeastOnce); // F, retained per unit
+                            let _ = client.try_subscribe(KILL_FILTER, QoS::AtLeastOnce); // K, retained per unit
                             let _ = tx.send(Msg::Connected);
                         }
                         Event::Incoming(Packet::Publish(p)) => {
@@ -161,7 +163,8 @@ fn main() {
                 bench.rec.flush(t);
                 last_flush = t;
             }
-            if t - last_status >= settings.status_every_s {
+            // a FOCUS / KILL just changed: say so now, so a page sees it honoured within a second
+            if t - last_status >= settings.status_every_s || std::mem::take(&mut bench.say_soon) {
                 bench.say_status(t);
                 last_status = t;
             }

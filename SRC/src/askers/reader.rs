@@ -157,6 +157,19 @@ impl Reader {
         self.units.iter().filter(|(_, u)| u.inflight.is_some()).map(|(d, _)| d)
     }
 
+    /// FOCUS: this unit's next round is due now, not after `read_active_every_s` /
+    /// `read_idle_every_s`. Its own rules still hold: a unit backing off after a failure,
+    /// or learning (one lesson a second), keeps its wait — focus never hammers a unit
+    /// that is not answering. True when the unit is due now.
+    pub fn hurry(&mut self, device: &str, now: f64) -> bool {
+        let Some(u) = self.units.get_mut(device) else { return false };
+        if u.inflight.is_some() || u.in_row > 0 || u.mode == "learning" || u.mode == "backing off" {
+            return false;
+        }
+        u.next = u.next.min(now);
+        true
+    }
+
     fn consider(&mut self, device: &str, now: f64, lib: &Library) {
         if self.units.contains_key(device) || self.none.contains(device) || !is_unit(device) {
             return;

@@ -126,6 +126,9 @@ pub struct Recorder {
     pub out: Vec<Outgoing>,
     /// The setups a person saved (WEB.OsApi's setups.sqlite), restated as Setup slots.
     pub setups: Option<PathBuf>,
+    /// K (KILL) on the Capture Timeline (topic::KILL_ROOT): nothing these units say is
+    /// kept — no read, no rig, no attention, no slot — until K is let go.
+    pub killed: BTreeSet<String>,
 }
 
 impl Recorder {
@@ -156,7 +159,13 @@ impl Recorder {
             online: false,
             out: Vec::new(),
             setups: None,
+            killed: BTreeSet::new(),
         }
+    }
+
+    /// False while the unit is KILLed: what it says is not recorded.
+    pub fn kept(&self, device: &str) -> bool {
+        !self.killed.contains(device)
     }
 
     pub fn count(&mut self, key: &str, by: u64) {
@@ -226,7 +235,7 @@ impl Recorder {
         }
         let mut payload = payload;
         let b64 = env.get("block").and_then(|b| b.get("base64")).and_then(Value::as_str).unwrap_or("").to_string();
-        if !b64.is_empty() {
+        if !b64.is_empty() && self.kept(device) {
             let clean: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
             let data = base64::engine::general_purpose::STANDARD.decode(clean.as_bytes()).unwrap_or_default();
             if !data.is_empty() {
@@ -247,6 +256,10 @@ impl Recorder {
     /// One live message, into the rig (and the reads, for a recording device).
     pub fn ingest(&mut self, now: f64, device: &str, leaf: &str, payload: &[u8], retained: bool) {
         const SELF_TEST_LEAF: &str = "SelfTest";
+        if !self.kept(device) {
+            self.count("killed", 1);
+            return;
+        }
         let text = self.decode(payload);
         let rig = self.rigs.entry(device.to_string()).or_default();
         match &text {
@@ -315,6 +328,9 @@ impl Recorder {
     /// One NAB ALL snapshot: every setting it read goes into the rig at once,
     /// one read row holds the whole snapshot, and the rig is written now.
     pub fn nabbed(&mut self, device: &str, leaves: &BTreeMap<String, LeafValue>, command: &str, now: f64) {
+        if !self.kept(device) {
+            return; // KILLed: an answer still in flight when K was pressed is not kept
+        }
         let rig = self.rigs.entry(device.to_string()).or_default();
         rig.retain(|k, _| !k.starts_with("Nab/") || leaves.contains_key(k));
         rig.extend(leaves.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -333,6 +349,9 @@ impl Recorder {
     /// One trace round: every shown channel's Trace/<channel> leaf at once, a
     /// channel no longer shown taken away, the rig written at that moment.
     pub fn traced(&mut self, device: &str, leaves: &BTreeMap<String, String>, now: f64) {
+        if !self.kept(device) {
+            return; // KILLed: an answer still in flight when K was pressed is not kept
+        }
         let rig = self.rigs.entry(device.to_string()).or_default();
         rig.retain(|k, _| !k.starts_with("Trace/") || leaves.contains_key(k));
         rig.extend(leaves.iter().map(|(k, v)| (k.clone(), LeafValue::Text(v.clone()))));
@@ -350,6 +369,9 @@ impl Recorder {
 
     /// One READ ALWAYS answer: its fields as Reading/<endpoint>/<field>, one read row.
     pub fn landed(&mut self, device: &str, leaves: &BTreeMap<String, LeafValue>, command: &str, now: f64) {
+        if !self.kept(device) {
+            return; // KILLed: an answer still in flight when K was pressed is not kept
+        }
         let rig = self.rigs.entry(device.to_string()).or_default();
         rig.extend(leaves.iter().map(|(k, v)| (k.clone(), v.clone())));
         self.has_readings.insert(device.to_string());
@@ -366,6 +388,9 @@ impl Recorder {
     /// One ROUND ROBIN answer: `Reading/RoundRobin/<FUNC>`, one read row; the
     /// first answer of a function on a unit is a winner in nab_known.
     pub fn rounded(&mut self, device: &str, leaf: &str, value: LeafValue, query: Option<&str>, now: f64) {
+        if !self.kept(device) {
+            return; // KILLed: an answer still in flight when K was pressed is not kept
+        }
         let body = value.text();
         self.rigs.entry(device.to_string()).or_default().insert(leaf.to_string(), value);
         self.has_readings.insert(device.to_string());
@@ -382,6 +407,9 @@ impl Recorder {
 
     /// Write one device's rig row, unless it is the same as the last.
     pub fn write_rig(&mut self, device: &str, now: f64) {
+        if !self.kept(device) {
+            return; // KILLed: an answer still in flight when K was pressed is not kept
+        }
         let rig = self.rigs.get(device).cloned().unwrap_or_default();
         let fp = rig::fingerprint(&rig);
         if self.written.get(device).map(|w| w.1 == fp).unwrap_or(false) {

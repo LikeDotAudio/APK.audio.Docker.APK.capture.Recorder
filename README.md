@@ -46,6 +46,9 @@ Started with the portal broker (`POD.databus/DATABUS.Broker.MQTT/Docker/docker-c
 |---|---|---|---|
 | `APK.audio/System/Protocols/+/Device/#` | in | both | everything the plugins say about their devices; `…/Reply` answers its askers |
 | `APK.audio/System/Protocols/capture-recorder/outgoing/write` | in | no | `{device, command, by, ttl_s}` — a write another program wants sent behind the gate |
+| `APK.audio/System/Protocols/capture-recorder/incoming/record` | in | yes | `1` / `0` — RECORD / STOP |
+| `APK.audio/System/Protocols/capture-recorder/incoming/focus/<capture>` | in | yes | `{device, on: true, by, ts}` — **F (FOCUS)**: that unit's READ ALWAYS / ROUND ROBIN back to back, one exchange in flight, behind the relay and any asker whose own turn has come; read even while STOPped. Empty payload lets go |
+| `APK.audio/System/Protocols/capture-recorder/incoming/kill/<capture>` | in | yes | `{device, on: true, by, ts}` — **K (KILL)**: nothing of the recorder's own asked of the unit, nothing it says kept (no read, rig, attention, slot) until let go; the relay still serves a person's write. Empty payload lets go |
 | `APK.audio/System/Protocols/visa/Device/<Family>/<Model>/<Dev>/Write` | out | no | one SCPI query (or stack) at a time per unit |
 | `APK.audio/System/Captures/Rig/<device>` | out | yes | `{device, ts, rig: {leaf: text}}` for a device with readings, when its rig changed |
 | `APK.audio/System/Captures/Attention/<device>` | out | yes | `{device, leaf, word, was, ts}` |
@@ -62,7 +65,7 @@ every ConnAck.
 
 Tables `reads`, `rigs`, `attention`, `screens`, `blobs`, `nab_known` as they always were, and
 `agent` — this agent's status (every asker's per-unit state) every `status_every_s`, which
-OsApi shows as `recorder` at `/api/os/captures`. `rigs.state` is
+OsApi shows as `recorder` at `/api/os/captures`. It lists `focus`, `killed` and `skipped` (why a killed unit is not asked), said within a second of a change — what `/api/os/captures/controls` and the Capture Timeline's F / K buttons read back. `rigs.state` is
 [`contracts/proto/capture_rig.proto`](../../../contracts/proto/capture_rig.proto) `RigSnapshot`,
 zlib-compressed; the SDK tag ships the schema and its vectors (`apkaudio_contracts::capture_rule::RIG_SCHEMA`, `RIG_VECTORS`), which `cargo test` holds the encoder to:
 

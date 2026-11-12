@@ -12,8 +12,8 @@ description = "The bench's DATA recorder: every read under System/Protocols/+/De
 # From the SDK tag, like every plugin: the broker credentials and backoff
 # (contracts) and the one way an agent opens its session (runner's Session —
 # client id, max_packet, paced reconnects).
-apkaudio-contracts = { git = "https://github.com/LikeDotAudio/APK.plugin.SDK", tag = "sdk-v2.4" }
-apk-plugin-runner = { git = "https://github.com/LikeDotAudio/APK.plugin.SDK", tag = "sdk-v2.4" }
+apkaudio-contracts = { git = "https://github.com/LikeDotAudio/APK.plugin.SDK", tag = "sdk-v2.5" }
+apk-plugin-runner = { git = "https://github.com/LikeDotAudio/APK.plugin.SDK", tag = "sdk-v2.5" }
 rumqttc = "0.24"
 serde_json = { version = "1", features = ["preserve_order"] }
 # The rig snapshot (contracts/proto/capture_rig.proto). Derive only: the

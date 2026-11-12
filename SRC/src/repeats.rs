@@ -47,16 +47,22 @@ pub const SOURCE: &str = "capture-recorder";
 /// (a number canonical, so `+0.00000000E+00` == `0`); any other object without its time
 /// stamps; else the text itself, trimmed.
 pub fn same_key(text: Option<&str>) -> Option<String> {
+    // 15 significant digits (a JSON parser's last-bit noise is not a change — an instrument
+    // says at most ~10), shortest form: 0, 1.5, 9.9e37 (SCPI's overload), 1e-5
+    fn number(n: f64) -> String {
+        let n = format!("{n:.14e}").parse::<f64>().unwrap_or(n) + 0.0;
+        if n != 0.0 && (n.abs() >= 1e6 || n.abs() < 1e-4) { format!("{n:e}") } else { format!("{n}") }
+    }
     fn canon(v: &Value) -> String {
         match v {
             Value::String(s) => {
                 let s = s.trim().trim_matches('"').trim();
                 match s.parse::<f64>() {
-                    Ok(n) if n.is_finite() => format!("{}", n + 0.0),
+                    Ok(n) if n.is_finite() => number(n),
                     _ => s.to_string(),
                 }
             }
-            Value::Number(n) => n.as_f64().map(|f| format!("{}", f + 0.0)).unwrap_or_else(|| n.to_string()),
+            Value::Number(n) => n.as_f64().map(number).unwrap_or_else(|| n.to_string()),
             other => other.to_string(),
         }
     }
@@ -372,6 +378,8 @@ mod tests {
         assert_eq!(same_key(Some(&plugin("+0.00000000E+00", "a"))), same_key(Some(&plugin("+0.00000000E+00", "b"))));
         assert_eq!(same_key(Some(&plugin("+0.00000000E+00", "a"))), same_key(Some(r#"{"value":0,"unit":"","command":":CALC:AVER:MIN?"}"#)));
         assert_eq!(same_key(Some("-0.0")), same_key(Some("0")));
+        assert_eq!(same_key(Some("+9.90000000E+37")).as_deref(), Some("9.9e37"), "an overload reads as one");
+        assert_eq!(same_key(Some(r#"{"value":9.9e37}"#)), same_key(Some("+9.90000000E+37")));
         assert_ne!(same_key(Some("1.5")), same_key(Some("1.6")));
         assert_eq!(same_key(None), None);
         assert_ne!(same_key(Some("")), None, "an empty text is a value, a NULL is not");

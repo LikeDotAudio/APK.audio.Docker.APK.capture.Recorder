@@ -135,6 +135,8 @@ pub struct Recorder {
     pub gap: BTreeMap<String, (f64, String)>,
     /// unit -> leaf -> when that data leaf last arrived live (a rig keeps only fresh ones).
     fresh: HashMap<String, HashMap<String, f64>>,
+    /// When trust was first judged (the recorder's start): a unit never proven within trust_s of it is tombstoned.
+    born: Option<f64>,
 }
 
 /// A data leaf: what a rig snapshot claims was measured (vs the unit's document, status…).
@@ -181,6 +183,7 @@ impl Recorder {
             proven: HashMap::new(),
             gap: BTreeMap::new(),
             fresh: HashMap::new(),
+            born: None,
         }
     }
 
@@ -242,9 +245,20 @@ impl Recorder {
 
     /// Nothing proven for trust_s: the unit is not trusted any more — tombstoned.
     pub fn decay(&mut self, now: f64) {
+        let born = *self.born.get_or_insert(now);
         let stale: Vec<String> = self.proven.iter().filter(|(_, t)| now - **t > self.s.trust_s).map(|(d, _)| d.clone()).collect();
         for d in stale {
             self.tombstone(&d, now, &format!("nothing proven for {:.0} s", self.s.trust_s));
+        }
+        // a unit seen (its retained topics replayed) but never proven since the start — its
+        // document reaped before we came up, so no tombstone ever arrived live — is not alive
+        if now - born > self.s.trust_s {
+            let never: Vec<String> = self.rigs.keys()
+                .filter(|d| topic::is_unit(d) && !self.proven.contains_key(*d) && !self.gap.contains_key(*d))
+                .cloned().collect();
+            for d in never {
+                self.tombstone(&d, now, "never proven since the recorder started");
+            }
         }
     }
 

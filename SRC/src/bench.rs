@@ -801,6 +801,20 @@ mod tests {
         assert_eq!(nulls(&b), 1);
     }
 
+    /// A unit whose retained topics replay at the start but which never answers (its
+    /// document was reaped while the recorder was down) is tombstoned after trust_s too.
+    #[test]
+    fn a_unit_never_proven_since_the_start_is_offline_after_the_trust_window() {
+        let mut b = reading_bench();
+        b.recording = false;
+        b.feed(&format!("{DOC}/Reading/Get_Volt"), b"6.0E+1", true, 0.7);
+        b.tick(1.0);
+        assert!(!b.rec.gap.contains_key(DEV));
+        b.tick(1.0 + b.rec.s.trust_s + 1.0);
+        assert_eq!(b.status()["offline"][DEV]["why"], "never proven since the recorder started");
+        assert_eq!(nulls(&b), 0, "nothing was recorded: no gap to close");
+    }
+
     #[test]
     fn a_request_for_no_unit_is_refused() {
         let mut b = bench();

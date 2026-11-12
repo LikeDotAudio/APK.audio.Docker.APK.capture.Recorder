@@ -2,7 +2,8 @@
 // MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
 //! The one SQLite file — the same tables, the same columns, the same file the
 //! Python recorder kept (so a bench keeps its history across ROAD-3532), plus
-//! `agent`, the row WEB.OsApi reads this agent's status from.
+//! `agent`, the row WEB.OsApi reads this agent's status from, and `sessions`,
+//! every RECORD / STOP edge with its time (ROAD-3744: the Gantivity chart's session lane).
 //!
 //! ONE WRITER: this agent. WEB.OsApi opens the file read-only
 //! (SRC/capture_store.py) for /api/os/captures*.
@@ -27,6 +28,8 @@ CREATE TABLE IF NOT EXISTS agent (name TEXT PRIMARY KEY, ts REAL NOT NULL, doc T
 CREATE TABLE IF NOT EXISTS selftests (hour TEXT NOT NULL, device TEXT NOT NULL, ts REAL NOT NULL, verdict TEXT,
                                       calibrated TEXT, since_days REAL, cal_count INTEGER, doc TEXT NOT NULL,
                                       PRIMARY KEY (device, hour));
+CREATE TABLE IF NOT EXISTS sessions (ts REAL NOT NULL, recording INTEGER NOT NULL, why TEXT);
+CREATE INDEX IF NOT EXISTS sessions_ts ON sessions (ts);
 ";
 
 /// The database, or nothing (a recorder with no file still broadcasts).
@@ -210,6 +213,38 @@ impl Store {
             let _ = self.db.execute(&format!("DELETE FROM {table} WHERE ts < ?"), params![now - keep_days * 86400.0]);
         }
         let _ = self.db.execute("DELETE FROM blobs WHERE sha NOT IN (SELECT DISTINCT sha FROM screens)", []);
+    }
+
+    // -- sessions: every RECORD / STOP edge, with its time (ROAD-3744)
+
+    /// One RECORD (`on`) or STOP edge. Committed at once: an edge is rare and must survive a crash.
+    /// Never pruned — a few rows a day, and the Gantivity chart's session lane is read from them.
+    pub fn session_edge(&mut self, ts: f64, on: bool, why: &str) {
+        self.begin();
+        let _ = self.db.execute("INSERT INTO sessions VALUES (?,?,?)", params![ts, on as i64, why]);
+        self.commit();
+    }
+
+    /// The newest edge: (ts, on), or None before the first RECORD.
+    pub fn last_session_edge(&self) -> Option<(f64, bool)> {
+        self.db
+            .query_row("SELECT ts, recording FROM sessions ORDER BY ts DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)))
+            .optional().ok().flatten()
+    }
+
+    /// When the agent last wrote its status row — the last moment a previous run was proven alive.
+    pub fn agent_said(&self, name: &str) -> Option<f64> {
+        self.db.query_row("SELECT ts FROM agent WHERE name=?", [name], |r| r.get(0)).optional().ok().flatten()
+    }
+
+    /// A session a previous run left open (it ended — crash, rebuild — while RECORD was on):
+    /// closed at that run's last status, the last moment it was proven to be recording.
+    /// Nothing is claimed past it (haze until proven). True when one was closed.
+    pub fn close_dangling_session(&mut self, now: f64) -> bool {
+        let Some((ts, true)) = self.last_session_edge() else { return false };
+        let at = self.agent_said("recorder").filter(|&s| s >= ts).unwrap_or(ts).min(now);
+        self.session_edge(at, false, "the recorder ended while recording (its last status)");
+        true
     }
 
     /// This agent's status document, for WEB.OsApi's /api/os/captures.

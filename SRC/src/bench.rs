@@ -64,6 +64,13 @@ impl Bench {
     /// The recorder with every asker its settings turn on.
     pub fn new(rec: Recorder, lib: Library, now: f64) -> Self {
         let s = rec.s.clone();
+        let mut rec = rec;
+        // a session the previous run left open ends where it was last proven (ROAD-3744)
+        if let Some(st) = rec.store.as_mut() {
+            if st.close_dangling_session(now) {
+                println!("   ⏹ [capture-recorder] the last run ended while recording: its session closed at its last status");
+            }
+        }
         Bench {
             nabber: s.nab_all.then(|| Nabber::new(&s)),
             shooter: s.screens.then(|| Shooter::new(&s)),
@@ -142,6 +149,11 @@ impl Bench {
             let on = crate::topic::record_on(payload);
             if on != self.recording {
                 println!("   {} [capture-recorder] {}", if on { "⏺" } else { "⏹" }, if on { "RECORD" } else { "STOP" });
+                // the edge, with its time: the Gantivity chart's session lane (ROAD-3744)
+                if let Some(st) = self.rec.store.as_mut() {
+                    st.session_edge(now, on, if on { "RECORD" } else { "STOP" });
+                }
+                self.say_soon = true;
             }
             self.recording = on;
             return;
@@ -400,6 +412,44 @@ mod tests {
         assert_eq!(writes(&b), vec!["*IDN?".to_string()], "a page's write still goes");
         b.feed(RECORD_TOPIC, br#"{"on": true}"#, true, 3.5);
         assert!(b.recording);
+    }
+
+    fn edges(b: &Bench) -> Vec<(f64, bool, String)> {
+        let st = b.rec.store.as_ref().unwrap();
+        let mut q = st.db.prepare("SELECT ts, recording, why FROM sessions ORDER BY ts").unwrap();
+        q.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?))).unwrap().flatten().collect()
+    }
+
+    #[test]
+    fn every_record_and_stop_edge_is_kept_with_its_time_and_only_the_edges() {
+        let mut b = bench();
+        b.recording = false;
+        b.feed(RECORD_TOPIC, b"1", true, 10.0);
+        b.feed(RECORD_TOPIC, b"1", false, 11.0); // said again: no edge
+        b.feed(RECORD_TOPIC, b"0", false, 20.0);
+        b.feed(RECORD_TOPIC, b"0", false, 21.0);
+        b.feed(RECORD_TOPIC, br#"{"on": true}"#, false, 30.0);
+        assert_eq!(edges(&b), vec![(10.0, true, "RECORD".into()), (20.0, false, "STOP".into()), (30.0, true, "RECORD".into())]);
+    }
+
+    #[test]
+    fn a_session_the_last_run_left_open_ends_at_its_last_status() {
+        let mut st = Store::memory();
+        st.session_edge(100.0, true, "RECORD");
+        st.say_status("recorder", 160.0, "{}");
+        st.commit();
+        let mut rec = Recorder::new(Settings::defaults(), Some(st));
+        rec.online = true;
+        let lib = fixture(&[]);
+        let mut b = Bench::new(rec, lib, 500.0);
+        assert_eq!(edges(&b)[1].0, 160.0, "closed where it was last proven, never at the restart");
+        assert!(!edges(&b)[1].1);
+        // the retained RECORD replayed to the new run: a new session from now
+        b.feed(RECORD_TOPIC, b"1", true, 501.0);
+        assert_eq!(edges(&b).last().unwrap(), &(501.0, true, "RECORD".to_string()));
+        // a clean run leaves nothing to close
+        let again = Bench::new(Recorder::new(Settings::defaults(), Some(Store::memory())), fixture(&[]), 0.0);
+        assert!(edges(&again).is_empty());
     }
 
     #[test]

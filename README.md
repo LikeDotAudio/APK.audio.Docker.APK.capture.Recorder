@@ -66,7 +66,7 @@ every ConnAck.
 
 Tables `reads`, `rigs`, `attention`, `screens`, `blobs`, `nab_known` as they always were, and
 `agent` — this agent's status (every asker's per-unit state) every `status_every_s`, which
-OsApi shows as `recorder` at `/api/os/captures`. It lists `focus`, `killed` and `skipped` (why a killed unit is not asked), said within a second of a change — what `/api/os/captures/controls` and the Capture Timeline's F / K buttons read back. `rigs.state` is
+OsApi shows as `recorder` at `/api/os/captures`. It lists `focus`, `killed` and `skipped` (why a killed unit is not asked), said within a second of a change — what `/api/os/captures/controls` and the Capture Timeline's F / K buttons read back. `sessions` (ROAD-3744) is every RECORD / STOP edge with its time (`ts, recording, why`), never pruned; a run that ended while recording has its session closed at its last `agent` row on the next start (the last moment it was proven recording), and `/api/os/captures/sessions` serves them to the Capture Timeline's session lane. `rigs.state` is
 [`contracts/proto/capture_rig.proto`](../../../contracts/proto/capture_rig.proto) `RigSnapshot`,
 zlib-compressed; the SDK tag ships the schema and its vectors (`apkaudio_contracts::capture_rule::RIG_SCHEMA`, `RIG_VECTORS`), which `cargo test` holds the encoder to:
 

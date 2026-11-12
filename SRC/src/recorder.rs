@@ -129,6 +129,24 @@ pub struct Recorder {
     /// K (KILL) on the Capture Timeline (topic::KILL_ROOT): nothing these units say is
     /// kept — no read, no rig, no attention, no slot — until K is let go.
     pub killed: BTreeSet<String>,
+    /// TRUST: unit -> when a real answer last proved it alive (live, never a retained replay).
+    pub proven: HashMap<String, f64>,
+    /// unit -> since when it is in a GAP (tombstoned: dead, or unproven past trust_s).
+    pub gap: BTreeMap<String, (f64, String)>,
+    /// unit -> leaf -> when that data leaf last arrived live (a rig keeps only fresh ones).
+    fresh: HashMap<String, HashMap<String, f64>>,
+}
+
+/// A data leaf: what a rig snapshot claims was measured (vs the unit's document, status…).
+pub fn is_data_leaf(leaf: &str) -> bool {
+    leaf.starts_with(&format!("{READING}/")) || leaf.starts_with("Nab/") || leaf.starts_with("Trace/")
+}
+
+/// A plugin's own refusal to reach the unit — `bounced:`, `held:`, no connected resource.
+/// Not the unit speaking: never a reading, and proof it is unreachable (unreachable is dead).
+pub fn is_bounce(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    t.contains("bounced") || t.contains("held:") || t.contains("no connected resource")
 }
 
 impl Recorder {
@@ -160,12 +178,74 @@ impl Recorder {
             out: Vec::new(),
             setups: None,
             killed: BTreeSet::new(),
+            proven: HashMap::new(),
+            gap: BTreeMap::new(),
+            fresh: HashMap::new(),
         }
     }
 
     /// False while the unit is KILLed: what it says is not recorded.
     pub fn kept(&self, device: &str) -> bool {
         !self.killed.contains(device)
+    }
+
+    /// TRUST: a non-VISA device is judged by its own plugin; a VISA unit only while a
+    /// real answer proved it alive within trust_s, and not tombstoned since.
+    pub fn trusted(&self, device: &str, now: f64) -> bool {
+        if !topic::is_unit(device) {
+            return true;
+        }
+        !self.gap.contains_key(device) && self.proven.get(device).map(|t| now - t <= self.s.trust_s).unwrap_or(false)
+    }
+
+    /// A real answer from the unit, live: it is alive. A gap ends here.
+    pub fn prove(&mut self, device: &str, now: f64) {
+        if !topic::is_unit(device) {
+            return;
+        }
+        self.proven.insert(device.to_string(), now);
+        if let Some((since, _)) = self.gap.remove(device) {
+            println!("   💚 [capture-recorder] {device} answered: recorded again (offline {:.0} s)", now - since);
+            self.dirty.insert(device.to_string());
+        }
+    }
+
+    /// THE TOMBSTONE: the unit is dead (or unproven past trust_s). The gap starts: ONE
+    /// NULL per data value — "no data", so every graph breaks its line here rather than
+    /// carrying the last value on — an `offline` attention, and from now nothing of it is
+    /// kept and no rig is taken until it is proven alive again.
+    pub fn tombstone(&mut self, device: &str, now: f64, why: &str) {
+        if !topic::is_unit(device) || self.gap.contains_key(device) {
+            return;
+        }
+        self.gap.insert(device.to_string(), (now, why.to_string()));
+        self.proven.remove(device);
+        self.dirty.remove(device);
+        println!("   🪦 [capture-recorder] {device} offline ({why}): its gap starts, nothing kept until it answers");
+        // the values it was recording live (never a retained one it only replayed)
+        let mut leaves: Vec<String> = self.fresh.remove(device).map(|f| f.into_keys().collect()).unwrap_or_default();
+        leaves.sort();
+        let already = self.store.as_ref().map(|st| st.in_gap(device)).unwrap_or(true);
+        if already || leaves.is_empty() || !self.kept(device) {
+            return; // a restart finds the gap's NULL already written; nothing recorded, nothing to close
+        }
+        if let Some(st) = &mut self.store {
+            for leaf in &leaves {
+                st.read(now, device, leaf, None);
+            }
+            st.attention(now, device, "presence", "offline", None);
+        }
+        self.count("gaps", 1);
+        self.fill("Attention", json!({"device": device, "leaf": "presence", "word": "offline", "was": Value::Null, "ts": now}));
+        self.commit();
+    }
+
+    /// Nothing proven for trust_s: the unit is not trusted any more — tombstoned.
+    pub fn decay(&mut self, now: f64) {
+        let stale: Vec<String> = self.proven.iter().filter(|(_, t)| now - **t > self.s.trust_s).map(|(d, _)| d.clone()).collect();
+        for d in stale {
+            self.tombstone(&d, now, &format!("nothing proven for {:.0} s", self.s.trust_s));
+        }
     }
 
     pub fn count(&mut self, key: &str, by: u64) {
@@ -260,6 +340,15 @@ impl Recorder {
             self.count("killed", 1);
             return;
         }
+        // A Write is an attempt, not data; a plugin's bounce is not the unit speaking.
+        if leaf == "Write" {
+            self.count("attempts", 1);
+            return;
+        }
+        if leaf == "Reply" && is_bounce(&String::from_utf8_lossy(payload)) {
+            self.count("bounced", 1);
+            return;
+        }
         let text = self.decode(payload);
         let rig = self.rigs.entry(device.to_string()).or_default();
         match &text {
@@ -280,6 +369,14 @@ impl Recorder {
                     self.count("self_tests", 1);
                 }
             }
+        }
+        let unit = topic::is_unit(device);
+        if unit && !retained && is_data_leaf(leaf) && text.is_some() {
+            self.prove(device, now); // a live reading: the plugin got it from the unit
+            self.fresh.entry(device.to_string()).or_default().insert(leaf.to_string(), now);
+        }
+        if unit && !self.trusted(device, now) {
+            return; // dead or unproven: the rig holds it, nothing is kept
         }
         self.dirty.insert(device.to_string());
         if self.records(device) {
@@ -331,6 +428,11 @@ impl Recorder {
         if !self.kept(device) {
             return; // KILLed: an answer still in flight when K was pressed is not kept
         }
+        self.prove(device, now); // an asker's answer IS the unit speaking
+        let f = self.fresh.entry(device.to_string()).or_default();
+        for k in leaves.keys().cloned().collect::<Vec<_>>() {
+            f.insert(k, now);
+        }
         let rig = self.rigs.entry(device.to_string()).or_default();
         rig.retain(|k, _| !k.starts_with("Nab/") || leaves.contains_key(k));
         rig.extend(leaves.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -352,6 +454,11 @@ impl Recorder {
         if !self.kept(device) {
             return; // KILLed: an answer still in flight when K was pressed is not kept
         }
+        self.prove(device, now); // an asker's answer IS the unit speaking
+        let f = self.fresh.entry(device.to_string()).or_default();
+        for k in leaves.keys().cloned().collect::<Vec<_>>() {
+            f.insert(k, now);
+        }
         let rig = self.rigs.entry(device.to_string()).or_default();
         rig.retain(|k, _| !k.starts_with("Trace/") || leaves.contains_key(k));
         rig.extend(leaves.iter().map(|(k, v)| (k.clone(), LeafValue::Text(v.clone()))));
@@ -372,6 +479,11 @@ impl Recorder {
         if !self.kept(device) {
             return; // KILLed: an answer still in flight when K was pressed is not kept
         }
+        self.prove(device, now); // an asker's answer IS the unit speaking
+        let f = self.fresh.entry(device.to_string()).or_default();
+        for k in leaves.keys().cloned().collect::<Vec<_>>() {
+            f.insert(k, now);
+        }
         let rig = self.rigs.entry(device.to_string()).or_default();
         rig.extend(leaves.iter().map(|(k, v)| (k.clone(), v.clone())));
         self.has_readings.insert(device.to_string());
@@ -390,6 +502,11 @@ impl Recorder {
     pub fn rounded(&mut self, device: &str, leaf: &str, value: LeafValue, query: Option<&str>, now: f64) {
         if !self.kept(device) {
             return; // KILLed: an answer still in flight when K was pressed is not kept
+        }
+        self.prove(device, now); // an asker's answer IS the unit speaking
+        let f = self.fresh.entry(device.to_string()).or_default();
+        for k in vec![leaf.to_string()] {
+            f.insert(k, now);
         }
         let body = value.text();
         self.rigs.entry(device.to_string()).or_default().insert(leaf.to_string(), value);
@@ -410,7 +527,16 @@ impl Recorder {
         if !self.kept(device) {
             return; // KILLed: an answer still in flight when K was pressed is not kept
         }
-        let rig = self.rigs.get(device).cloned().unwrap_or_default();
+        if !self.trusted(device, now) {
+            return; // TRUST: no rig of a unit not proven alive
+        }
+        let mut rig = self.rigs.get(device).cloned().unwrap_or_default();
+        if topic::is_unit(device) {
+            // only values proven within trust_s — a retained value from before it died is not a reading
+            let fresh = self.fresh.get(device);
+            let trust = self.s.trust_s;
+            rig.retain(|leaf, _| !is_data_leaf(leaf) || fresh.and_then(|f| f.get(leaf)).map(|t| now - t <= trust).unwrap_or(false));
+        }
         let fp = rig::fingerprint(&rig);
         if self.written.get(device).map(|w| w.1 == fp).unwrap_or(false) {
             return;

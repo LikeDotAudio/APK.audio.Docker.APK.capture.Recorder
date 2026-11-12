@@ -83,6 +83,14 @@ impl Store {
         let _ = self.db.execute("INSERT INTO reads VALUES (?,?,?,?)", params![ts, device, leaf, value]);
     }
 
+    /// Whether a unit's newest read is a NULL — the explicit "no data" a tombstone writes:
+    /// it is in a gap already (a restart does not write the gap's NULL a second time).
+    pub fn in_gap(&self, device: &str) -> bool {
+        self.db
+            .query_row("SELECT value IS NULL FROM reads WHERE device=? ORDER BY ts DESC LIMIT 1", [device], |r| r.get::<_, bool>(0))
+            .unwrap_or(false)
+    }
+
     /// A unit's hourly self-test report (`<device>/SelfTest`, AUDIO.komand's the_hour), with its
     /// calibration — one row per device per hour, NEVER PRUNED: the unit's own record of how it
     /// tested and how long since it was calibrated (owner, 2026-11-07). The retained copy read

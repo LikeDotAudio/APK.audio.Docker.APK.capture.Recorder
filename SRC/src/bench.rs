@@ -156,6 +156,7 @@ impl Bench {
             return;
         }
         let Some((device, leaf)) = split_topic(topic) else { return };
+        self.trust(&device, &leaf, payload, retained, now);
         let is_reply = leaf == "Reply" && !payload.is_empty() && !retained;
         if is_reply {
             if let Ok(env) = serde_json::from_slice::<Value>(payload) {
@@ -172,6 +173,57 @@ impl Bench {
                 self.hurry(&device, now);
                 self.ask(now, answered);
             }
+        }
+    }
+
+    /// TRUST — what a message says about whether its unit is alive (owner 2026-11-12:
+    /// "the device should stop when the tombstone publishes"). Before it is recorded:
+    ///   TOMBSTONE  the unit's own document reaped (an empty payload at
+    ///              `…/Device/<Family>/<Model>/<Dev…>`), or saying `connected`/`reachable` 0
+    ///              or a dead state; or a live Reply that is the plugin's bounce / hold.
+    ///   PROOF      a live Reply carrying the unit's answer (`raw`, or the unit's own
+    ///              error codes), or a live Reading / Read the plugin got from it.
+    /// A retained replay never proves anything: it is how the unit WAS.
+    fn trust(&mut self, device: &str, leaf: &str, payload: &[u8], retained: bool, now: f64) {
+        let doc_unit = format!("{device}/{leaf}");
+        if !is_unit(device) && leaf.starts_with("Dev") && is_unit(&doc_unit) {
+            // the unit's own document (it splits to its parent level)
+            let dead = if payload.is_empty() {
+                Some("its document was reaped".to_string())
+            } else {
+                serde_json::from_slice::<Value>(payload).ok().and_then(|d| {
+                    let zero = |k: &str| d.get(k).map(|v| v.as_i64() == Some(0) || v.as_bool() == Some(false)).unwrap_or(false);
+                    let word = ["status", "state", "presence"].iter().find_map(|k| d.get(*k).and_then(Value::as_str)).unwrap_or("");
+                    if zero("connected") { Some("connected 0".to_string()) }
+                    else if zero("reachable") { Some("reachable 0".to_string()) }
+                    else if !word.is_empty() && crate::slots::state_tone(word) == "dead" { Some(word.to_string()) }
+                    else { None }
+                })
+            };
+            if let Some(why) = dead {
+                self.rec.tombstone(&doc_unit, now, &why);
+            }
+            return;
+        }
+        if retained || payload.is_empty() || !is_unit(device) {
+            return;
+        }
+        if leaf == "Reply" {
+            let text = String::from_utf8_lossy(payload);
+            if crate::recorder::is_bounce(&text) {
+                let why = crate::recorder::cut(text.trim(), 120);
+                self.rec.tombstone(device, now, &why);
+                return;
+            }
+            let answered = serde_json::from_slice::<Value>(payload).ok().map(|env| {
+                env.get("raw").map(|r| !r.is_null()).unwrap_or(false)
+                    || env.get("instrument_errors").and_then(Value::as_array).map(|a| !a.is_empty()).unwrap_or(false)
+            });
+            if answered.unwrap_or(false) {
+                self.rec.prove(device, now);
+            }
+        } else if leaf == "Read" || leaf.starts_with("Reading/") {
+            self.rec.prove(device, now);
         }
     }
 
@@ -230,6 +282,7 @@ impl Bench {
     /// Every asker, once a second.
     pub fn tick(&mut self, now: f64) {
         // a person's or another program's write first, ahead of the recorder's next round
+        self.rec.decay(now); // nothing proven for trust_s: tombstoned
         let busy = self.busy(Who::Relay);
         self.relay.tick(&mut self.rec, &busy, now);
         let focused: Vec<String> = self.focus.values().filter(|d| self.focused(d)).cloned().collect();
@@ -280,6 +333,8 @@ impl Bench {
             // F / K as the recorder honours them (the retained topics are the request)
             "focus": self.focus.values().collect::<BTreeSet<_>>(),
             "killed": self.rec.killed,
+            // TRUST: units in a gap (dead or unproven) — nothing of theirs is kept until they answer
+            "offline": self.rec.gap.iter().map(|(d, (since, why))| (d.clone(), json!({"since": since, "why": why}))).collect::<serde_json::Map<_, _>>(),
             "skipped": self.rec.killed.iter().map(|d| (d.clone(), json!("KILL: not asked by RECORD, NAB ALL, READ ALWAYS, ROUND ROBIN or traces, and nothing it says is kept, until K is let go"))).collect::<serde_json::Map<_, _>>(),
             "screens": self.shooter.as_ref().map(Shooter::status),
             "nabs": self.nabber.as_ref().map(Nabber::status),
@@ -658,6 +713,92 @@ mod tests {
         b.tick(2.0);
         b.tick(40.0);
         assert_eq!(writes(&b).len(), 1);
+    }
+
+    // ------------------------------------------------------------- TRUST: tombstones and gaps
+
+    const DOC: &str = "APK.audio/System/Protocols/visa/Device/DMM/34401A/Dev7";
+
+    fn rigs_rows(b: &Bench) -> i64 {
+        b.rec.store.as_ref().unwrap().db.query_row("SELECT COUNT(*) FROM rigs WHERE device=?", [DEV], |r| r.get(0)).unwrap()
+    }
+
+    fn nulls(b: &Bench) -> i64 {
+        b.rec.store.as_ref().unwrap().db.query_row("SELECT COUNT(*) FROM reads WHERE device=? AND value IS NULL", [DEV], |r| r.get(0)).unwrap()
+    }
+
+    fn rows_of(b: &Bench, leaf: &str) -> i64 {
+        b.rec.store.as_ref().unwrap().db.query_row("SELECT COUNT(*) FROM reads WHERE device=? AND leaf=?", [DEV, leaf], |r| r.get(0)).unwrap()
+    }
+
+    /// A unit that answered, then its document reaped (the tombstone): ONE NULL per value,
+    /// no rigs after, nothing kept — and the gap ends only when it answers again.
+    #[test]
+    fn a_reaped_document_starts_a_gap_one_null_no_rigs_until_it_answers() {
+        let mut b = reading_bench();
+        b.tick(1.0);
+        read_reply(&mut b, "+1.0", 1.1);
+        assert!(b.rec.trusted(DEV, 1.2));
+        let rigs = rigs_rows(&b);
+        assert!(rigs > 0);
+        b.feed(DOC, b"", false, 2.0);
+        assert!(b.rec.gap.contains_key(DEV) && !b.rec.trusted(DEV, 2.1));
+        assert_eq!(nulls(&b), 1, "one NULL for its one value: the gap starts");
+        let newest: Option<String> = b.rec.store.as_ref().unwrap().db
+            .query_row("SELECT value FROM reads WHERE device=? AND leaf='Reading/meter_reading/value' ORDER BY ts DESC LIMIT 1", [DEV], |r| r.get(0)).unwrap();
+        assert_eq!(newest, None);
+        // stale retained values still sitting on the bus: no rigs, nothing kept, not a NULL every flush
+        b.feed(&format!("{DOC}/Reading/volts"), b"5.0", true, 3.0);
+        for t in [11.0, 21.0, 31.0] { b.rec.flush(t); }
+        b.feed(DOC, b"", false, 32.0);
+        assert_eq!(rigs_rows(&b), rigs, "no rig of a dead unit");
+        assert_eq!(nulls(&b), 1, "one NULL, not one per flush or per tombstone");
+        assert_eq!(b.status()["offline"][DEV]["why"], "its document was reaped");
+        // proven alive: a real answer
+        b.tick(40.0);
+        read_reply(&mut b, "+2.0", 40.1);
+        assert!(!b.rec.gap.contains_key(DEV), "the gap ends at its answer");
+        assert!(rigs_rows(&b) > rigs, "and its rigs resume");
+    }
+
+    /// connected 0 / reachable 0 on its document is a tombstone too; a bounced Reply
+    /// is one, and neither it nor a Write is ever kept as a read.
+    #[test]
+    fn a_bounce_and_a_write_are_not_data_and_a_bounce_is_a_tombstone() {
+        let mut b = reading_bench();
+        b.tick(1.0);
+        read_reply(&mut b, "+1.0", 1.1);
+        b.feed(&format!("{DOC}/Write"), b"SYST:VERS?", false, 2.0);
+        b.feed(&format!("{DOC}/Reply"), br#"{"command":"SYST:VERS?","error":"bounced: no connected resource for this device right now"}"#, false, 2.1);
+        assert_eq!(rows_of(&b, "Write"), 0, "a Write is an attempt, not a read");
+        assert_eq!(rows_of(&b, "Reply"), 0, "a bounce is not the unit speaking");
+        assert!(b.rec.gap.contains_key(DEV), "unreachable is dead");
+        let mut c = reading_bench();
+        c.feed(DOC, br#"{"model":"34401A","connected":1,"reachable":0}"#, false, 1.0);
+        c.tick(1.5);
+        read_reply(&mut c, "+1", 1.6);
+        c.feed(DOC, br#"{"model":"34401A","connected":0,"reachable":0}"#, false, 2.0);
+        assert_eq!(c.status()["offline"][DEV]["why"], "connected 0");
+    }
+
+    /// A rig is legitimate only from values proven within trust_s: a retained value from
+    /// before is left out, and a unit unproven past trust_s is tombstoned.
+    #[test]
+    fn a_rig_holds_only_values_proven_within_the_trust_window() {
+        let mut b = reading_bench();
+        b.feed(&format!("{DOC}/Reading/Get_Volt"), b"6.0E+1", true, 0.7); // retained, from days ago
+        b.rec.flush(0.8);
+        assert_eq!(rigs_rows(&b), 0, "nothing proven yet: no rig at all");
+        b.tick(1.0);
+        read_reply(&mut b, "+1.0", 1.1);
+        let rig = &b.rec.written[DEV].2;
+        assert!(rig.contains_key("Reading/meter_reading/value"));
+        assert!(!rig.contains_key("Reading/Get_Volt"), "a retained value is not a reading");
+        let trust = b.rec.s.trust_s;
+        b.recording = false; // nobody asks it any more
+        b.tick(1.1 + trust + 1.0);
+        assert!(b.rec.gap.contains_key(DEV), "nothing proven for trust_s: not trusted");
+        assert_eq!(nulls(&b), 1);
     }
 
     #[test]

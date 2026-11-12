@@ -145,6 +145,9 @@ pub struct Settings {
     pub read_active_every_s: f64,
     pub read_idle_every_s: f64,
     pub read_timeout_s: f64,
+    /// TRUST (unreachable is dead; nothing unverified this long is trusted): a unit's data is
+    /// recorded only while a real answer proved it alive within this many seconds.
+    pub trust_s: f64,
     // ROUND ROBIN
     pub round_robin: bool,
     pub round_robin_families: Vec<String>,
@@ -202,6 +205,7 @@ impl Settings {
             read_active_every_s: src.f("read_active_every_s", 5.0),
             read_idle_every_s: src.f("read_idle_every_s", 30.0),
             read_timeout_s: src.f("read_timeout_s", 30.0),
+            trust_s: src.f("trust_s", 300.0),
             round_robin: src.b("round_robin", true),
             round_robin_families: src.list("round_robin_families", "DMM, LCR, Power", ','),
             round_robin_every_s: src.f("round_robin_every_s", 1.0),

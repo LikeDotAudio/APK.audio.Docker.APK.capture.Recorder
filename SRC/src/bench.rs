@@ -409,6 +409,23 @@ mod tests {
         assert!(b.relay.status()["units"][DEV]["inflight"].is_null());
     }
 
+    /// 🐞 Retry with debug: a request's `"trace": true` rides its envelope to the unit, never alone.
+    #[test]
+    fn a_traced_request_carries_trace_on_its_envelope() {
+        let mut b = bench();
+        b.recording = false;
+        b.feed(&format!("{PROTOCOLS_ROOT}/visa/Device/DMM/34401A/Dev7/status"), b"online", false, 0.5);
+        b.feed(crate::topic::RELAY_TOPIC, json!({"device": DEV, "command": "OPEN 000-999", "by": "retry-debug",
+                                                 "correlation_id": "retry-1", "trace": true}).to_string().as_bytes(), false, 1.0);
+        let sent: Value = serde_json::from_str(writes(&b).last().unwrap()).unwrap();
+        assert_eq!(sent, json!({"command": "OPEN 000-999", "correlation_id": "retry-1", "trace": true}));
+        b.feed(&format!("{PROTOCOLS_ROOT}/visa/Device/DMM/34401A/Dev7/Reply"),
+               json!({"command": "OPEN 000-999", "error": "x", "correlation_id": "retry-1"}).to_string().as_bytes(), false, 1.1);
+        // no id: no trace, the command goes bare
+        b.feed(crate::topic::RELAY_TOPIC, json!({"device": DEV, "command": "*IDN?", "trace": true}).to_string().as_bytes(), false, 1.2);
+        assert_eq!(writes(&b).last().unwrap(), "*IDN?");
+    }
+
     #[test]
     fn a_request_for_no_unit_is_refused() {
         let mut b = bench();

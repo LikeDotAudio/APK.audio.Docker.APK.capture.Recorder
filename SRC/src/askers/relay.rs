@@ -24,6 +24,10 @@
 //! plugin echoes the id on `/Reply`, and the asker — and this relay, freeing
 //! the unit — match that answer by id, not by command text, so two askers
 //! asking the same query never take each other's answer.
+//!
+//! DEBUG (2026-11-11, "🐞 Retry with debug"): a request with an id may also say
+//! `"trace": true`; the envelope then carries it, and PLUGIN.VISA traces that
+//! one exchange step by step under the id. Never added by the relay itself.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -41,12 +45,15 @@ struct Request {
     until: f64,
     /// The asker's id, carried to `/Write` and back on `/Reply` (ROAD-3616).
     id: Option<String>,
+    /// The asker asked PLUGIN.VISA to trace this exchange (only with an id).
+    trace: bool,
 }
 
 impl Request {
     /// What goes on the unit's `/Write`: the command, or its envelope with the asker's id.
     fn payload(&self) -> String {
         match &self.id {
+            Some(id) if self.trace => json!({"command": self.command, "correlation_id": id, "trace": true}).to_string(),
             Some(id) => json!({"command": self.command, "correlation_id": id}).to_string(),
             None => self.command.clone(),
         }
@@ -113,7 +120,8 @@ impl Relay {
         let ttl = doc.get("ttl_s").and_then(Value::as_f64).filter(|t| *t > 0.0).unwrap_or(self.ttl);
         let by = doc.get("by").and_then(Value::as_str).unwrap_or("someone").to_string();
         let id = doc.get("correlation_id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
-        self.units.entry(device.clone()).or_default().queue.push_back(Request { command, by, until: now + ttl, id });
+        let trace = id.is_some() && doc.get("trace").and_then(Value::as_bool) == Some(true);
+        self.units.entry(device.clone()).or_default().queue.push_back(Request { command, by, until: now + ttl, id, trace });
         Some(device)
     }
 

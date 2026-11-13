@@ -142,7 +142,11 @@ fn main() {
     let (mut last_tick, mut last_flush, mut last_status, mut last_beat) = (Instant::now(), 0.0f64, 0.0f64, 0.0f64);
     let mut dropped: u64 = 0;
     loop {
-        let wait = Duration::from_secs(1).saturating_sub(last_tick.elapsed());
+        let mut wait = Duration::from_secs(1).saturating_sub(last_tick.elapsed());
+        // a FOCUS scaled by its track's thickness: wake for its next read, not only at the tick
+        if let Some(due) = bench.next_due(now()) {
+            wait = wait.min(Duration::from_secs_f64((due - now()).max(0.0)));
+        }
         match rx.recv_timeout(wait) {
             Ok(Msg::Connected) => {
                 bench.rec.restate = true; // a broker that restarted lost the slots: say them all again
@@ -156,6 +160,9 @@ fn main() {
                 eprintln!("⚠️  [{AGENT}] the MQTT thread ended");
                 std::process::exit(1);
             }
+        }
+        if last_tick.elapsed() < Duration::from_secs(1) {
+            bench.pace(now());
         }
         if last_tick.elapsed() >= Duration::from_secs(1) {
             last_tick = Instant::now();

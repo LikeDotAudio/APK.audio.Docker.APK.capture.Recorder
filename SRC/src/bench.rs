@@ -15,12 +15,18 @@
 //!          and the asker that just answered goes last, so the two readers take
 //!          turns. A unit backing off keeps its wait. Pressing F IS asking: a
 //!          focused unit is read even while STOPped (nothing else is).
+//!          THE TRACK'S THICKNESS (owner 2026-11-12: "increases the frequency of
+//!          the poll of that device by the scale of the track"): the FOCUS
+//!          message carries `scale`, the track's height over its normal height
+//!          (F = 4×, the sash any 1..10). A unit focused at scale × is read
+//!          every read_active_every_s / × — never sooner, still one in flight;
+//!          FOCUS_FULL_SCALE (10×) or no scale at all is back to back.
 //!   KILL   the unit is in every asker's busy set (nothing of the recorder's own
 //!          is sent) and the recorder keeps nothing it says (Recorder::killed),
 //!          until K is let go. The relay still serves a person's own write. The
 //!          status says so (`killed`, `skipped`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde_json::{json, Value};
 
@@ -28,6 +34,9 @@ use crate::askers::{nabber::Nabber, reader::Reader, relay::Relay, round_robin::R
 use crate::library::Library;
 use crate::recorder::Recorder;
 use crate::topic::{control_device, control_of, is_unit, split_topic, MUTE_TOPIC, RECORD_TOPIC, RELAY_TOPIC, SOURCE_FILTER};
+
+/// A FOCUS at this scale (or none given) reads back to back: as fast as the bench answers.
+pub const FOCUS_FULL_SCALE: f64 = 10.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Who {
@@ -54,10 +63,22 @@ pub struct Bench {
     pub recording: bool,
     /// F: capture segment -> unit key, as the retained FOCUS topics say.
     pub focus: BTreeMap<String, String>,
+    /// F: unit key -> the track's thickness (1..FOCUS_FULL_SCALE), as its FOCUS message says.
+    pub focus_scale: BTreeMap<String, f64>,
+    /// F: unit key -> when its readers were last hurried (the pace of a scaled focus).
+    paced: HashMap<String, f64>,
     /// K: capture segment -> unit key (mirrored into `rec.killed`).
     pub kill: BTreeMap<String, String>,
     /// A control changed: say the status at the next tick, not in status_every_s.
     pub say_soon: bool,
+}
+
+/// A FOCUS message's `scale` (the track's thickness), 1..FOCUS_FULL_SCALE; none or unreadable = full.
+fn focus_scale(payload: &[u8]) -> f64 {
+    serde_json::from_slice::<Value>(payload).ok()
+        .and_then(|v| v.get("scale").and_then(Value::as_f64))
+        .filter(|x| x.is_finite())
+        .map_or(FOCUS_FULL_SCALE, |x| x.clamp(1.0, FOCUS_FULL_SCALE))
 }
 
 impl Bench {
@@ -83,6 +104,8 @@ impl Bench {
             started: now,
             recording: false,
             focus: BTreeMap::new(),
+            focus_scale: BTreeMap::new(),
+            paced: HashMap::new(),
             kill: BTreeMap::new(),
             say_soon: false,
         }
@@ -127,6 +150,22 @@ impl Bench {
         match &device {
             Some(d) => { map.insert(segment, d.clone()); }
             None => { map.remove(&segment); }
+        }
+        if which == "focus" {
+            let scale = device.as_ref().map(|_| focus_scale(payload));
+            let before = was.as_ref().and_then(|w| self.focus_scale.get(w).copied());
+            if let Some(w) = &was {
+                self.focus_scale.remove(w);
+                self.paced.remove(w);
+            }
+            if let (Some(d), Some(x)) = (&device, scale) {
+                self.focus_scale.insert(d.clone(), x);
+            }
+            if was == device && before != scale {
+                println!("   🔦 [capture-recorder] FOCUS {} at {}×", device.clone().unwrap_or_default(), scale.unwrap_or(FOCUS_FULL_SCALE));
+                self.say_soon = true;
+                return;
+            }
         }
         if was == device {
             return;
@@ -246,14 +285,52 @@ impl Bench {
         }
     }
 
-    /// FOCUS: the unit's readers are due now (each keeps its own backoff).
+    /// The pace of a focused unit: seconds between its reads (0 = back to back).
+    fn pace_of(&self, device: &str) -> f64 {
+        let x = self.focus_scale.get(device).copied().unwrap_or(FOCUS_FULL_SCALE);
+        if x >= FOCUS_FULL_SCALE { 0.0 } else { self.rec.s.read_active_every_s / x.max(1.0) }
+    }
+
+    /// FOCUS: the unit's readers are due now (each keeps its own backoff) — at a
+    /// scaled focus only once its pace has passed since they were last hurried.
     fn hurry(&mut self, device: &str, now: f64) {
+        let pace = self.pace_of(device);
+        if pace > 0.0 && self.paced.get(device).is_some_and(|t| now < t + pace) {
+            return;
+        }
+        let mut went = false;
         if let Some(r) = &mut self.reader {
-            r.hurry(device, now);
+            went |= r.hurry(device, now);
         }
         if let Some(r) = &mut self.rounder {
-            r.hurry(device, now);
+            went |= r.hurry(device, now);
         }
+        // the pace runs from the read it hurried — or from the focus's first look, when the
+        // reader had not met the unit yet and its own first round is going out now anyway
+        if went || pace > 0.0 && !self.paced.contains_key(device) {
+            self.paced.insert(device.to_string(), now);
+        }
+    }
+
+    /// When the main loop should wake for a scaled focus's next read (None: the 1 s tick is soon enough).
+    pub fn next_due(&self, now: f64) -> Option<f64> {
+        self.focus.values().filter(|d| self.focused(d)).filter_map(|d| {
+            let pace = self.pace_of(d);
+            (pace > 0.0).then(|| self.paced.get(d).map_or(now, |t| t + pace))
+        }).map(|t| t.max(now + 0.05)).reduce(f64::min)
+    }
+
+    /// Between ticks: a scaled focus whose pace has come is read now, not at the next tick.
+    pub fn pace(&mut self, now: f64) {
+        let due: Vec<String> = self.focus.values().filter(|d| self.focused(d) && self.pace_of(d) > 0.0
+            && self.paced.get(*d).is_none_or(|t| now >= t + self.pace_of(d))).cloned().collect();
+        if due.is_empty() {
+            return;
+        }
+        for d in &due {
+            self.hurry(d, now);
+        }
+        self.ask(now, None);
     }
 
     /// Which asker claimed a /Reply (None: nobody's — a page's, a relayed write's).
@@ -351,6 +428,8 @@ impl Bench {
             "recording": self.recording,
             // F / K as the recorder honours them (the retained topics are the request)
             "focus": self.focus.values().collect::<BTreeSet<_>>(),
+            // the track's thickness each focus is honoured at (FOCUS_FULL_SCALE = back to back)
+            "focus_scale": self.focus.values().map(|d| (d.clone(), json!(self.focus_scale.get(d).copied().unwrap_or(FOCUS_FULL_SCALE)))).collect::<serde_json::Map<_, _>>(),
             "killed": self.rec.killed,
             // TRUST: units in a gap (dead or unproven) — nothing of theirs is kept until they answer
             "offline": self.rec.gap.iter().map(|(d, (since, why))| (d.clone(), json!({"since": since, "why": why}))).collect::<serde_json::Map<_, _>>(),
@@ -684,6 +763,48 @@ mod tests {
         assert_eq!(writes(&b).len(), 4, "let go: read_active_every_s again");
         b.tick(6.5);
         assert_eq!(writes(&b).len(), 5);
+    }
+
+    fn control_scaled(b: &mut Bench, scale: f64, now: f64) {
+        let topic = format!("{}/{}", crate::topic::FOCUS_ROOT, crate::topic::capture_segment(DEV));
+        b.feed(&topic, json!({"device": DEV, "on": true, "scale": scale}).to_string().as_bytes(), true, now);
+    }
+
+    /// THE TRACK'S THICKNESS: F at 4× reads every read_active_every_s / 4 — not back
+    /// to back, not on the plain cadence; the sash to 10× is back to back again.
+    #[test]
+    fn a_focus_scale_reads_that_many_times_as_often_and_ten_is_back_to_back() {
+        let mut b = reading_bench();
+        let pace = b.rec.s.read_active_every_s / 4.0;
+        control_scaled(&mut b, 4.0, 0.6);
+        assert!(b.focused(DEV));
+        assert_eq!(b.status()["focus_scale"][DEV], json!(4.0));
+        b.tick(1.0);
+        assert_eq!(writes(&b).len(), 1);
+        read_reply(&mut b, "+1.0", 1.1);
+        assert_eq!(writes(&b).len(), 1, "answered: at 4× the next waits for its pace {:?}", writes(&b));
+        let due = b.next_due(1.1).unwrap();
+        assert!((due - (1.0 + pace)).abs() < 1e-9, "the loop wakes for it: {due}");
+        b.pace(due - 0.1);
+        assert_eq!(writes(&b).len(), 1);
+        b.pace(due);
+        assert_eq!(writes(&b).len(), 2, "its pace came: read between ticks");
+        read_reply(&mut b, "+1.1", due + 0.1);
+        control_scaled(&mut b, 10.0, due + 0.2);
+        assert_eq!(b.status()["focus_scale"][DEV], json!(10.0));
+        b.tick(due + 0.3);
+        assert_eq!(writes(&b).len(), 3);
+        read_reply(&mut b, "+1.2", due + 0.4);
+        assert_eq!(writes(&b).len(), 4, "10×: back to back");
+        assert!(b.next_due(due + 0.4).is_none());
+    }
+
+    #[test]
+    fn a_focus_scale_is_clamped_and_none_is_full() {
+        assert_eq!(super::focus_scale(br#"{"scale": 0.2}"#), 1.0);
+        assert_eq!(super::focus_scale(br#"{"scale": 40}"#), super::FOCUS_FULL_SCALE);
+        assert_eq!(super::focus_scale(br#"{"on": true}"#), super::FOCUS_FULL_SCALE);
+        assert_eq!(super::focus_scale(br#"{"scale": 2.5}"#), 2.5);
     }
 
     /// FOCUS never starves another asker past its own rule: NAB ALL's turn

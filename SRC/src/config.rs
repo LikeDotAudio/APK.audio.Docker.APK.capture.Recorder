@@ -161,6 +161,12 @@ pub struct Settings {
     pub trace_points: usize,
     pub trace_timeout_s: f64,
     pub trace_devices: BTreeMap<String, String>,
+    /// THE ZOOM LADDER's level names, widest first (owner, 2026-11-12: "forest brush tree
+    /// branch leaf pore"). The first is the person's own timebase; each next is
+    /// `trace_zoom_factor` × tighter. Empty = no ladder.
+    pub trace_zoom: Vec<String>,
+    pub trace_zoom_every_s: f64,
+    pub trace_zoom_factor: f64,
     // the relay (ROAD-3553): other programs' writes behind the same gate
     pub relay_ttl_s: f64,
     pub relay_timeout_s: f64,
@@ -212,7 +218,7 @@ impl Settings {
             read_timeout_s: src.f("read_timeout_s", 30.0),
             trust_s: src.f("trust_s", 300.0),
             round_robin: src.b("round_robin", true),
-            round_robin_families: src.list("round_robin_families", "DMM, LCR, Power", ','),
+            round_robin_families: src.list("round_robin_families", "DMM, LCR, Power, Oscilloscope", ','),
             round_robin_every_s: src.f("round_robin_every_s", 1.0),
             round_robin_timeout_s: src.f("round_robin_timeout_s", 30.0),
             round_robin_max_backoff_s: src.f("round_robin_max_backoff_s", 300.0),
@@ -222,6 +228,9 @@ impl Settings {
             trace_points: src.n("trace_points", 1000),
             trace_timeout_s: src.f("trace_timeout_s", 30.0),
             trace_devices: src.pairs("trace_devices"),
+            trace_zoom: src.list("trace_zoom", "forest, brush, tree, branch, leaf, pore", ','),
+            trace_zoom_every_s: src.f("trace_zoom_every_s", 60.0),
+            trace_zoom_factor: src.f("trace_zoom_factor", 10.0).max(1.01),
             relay_ttl_s: src.f("relay_ttl_s", 5.0),
             relay_timeout_s: src.f("relay_timeout_s", 10.0),
             repeat_count: (src.n("repeat_count", 10) as u32).max(2),
@@ -260,7 +269,7 @@ mod tests {
         assert!(s.nab_skip.is_match(":MEAS:VOLT?"));
         assert!(!s.nab_skip.is_match(":VOLT:RANG?"));
         assert!(s.nab_indefinite.is_match("*IDN?"));
-        assert_eq!(s.round_robin_families, vec!["DMM", "LCR", "Power"]);
+        assert_eq!(s.round_robin_families, vec!["DMM", "LCR", "Power", "Oscilloscope"]);
         assert_eq!((s.repeat_count, s.mute_proof_every_s, s.mute_ask_every_s), (10, 3600.0, 600.0));
     }
 }

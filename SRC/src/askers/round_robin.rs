@@ -17,6 +17,12 @@
 //! WHAT IT WRITES — `Reading/RoundRobin/<FUNC>` {value, unit, command} and one
 //! `reads` row each, so /api/os/captures/reads?leaf=… is that function's series.
 //!
+//! UTOPIA (owner, 2026-11-12): a model whose table generates a `UTOPIA` nab (the
+//! readings it marks `"utopia": "reading"`, all asked for fresh and read in ONE
+//! message — the 54641D's channel sweep, the 4263A's trigger-and-fetch) cycles
+//! THAT instead of its MEASure singles: the table has said what the unit measures.
+//! Each answer lands as `Reading/UTOPIA/<reading>/<field>`.
+//!
 //! MUTED (src/repeats.rs): a function whose leaf a person muted is skipped in the cycle and
 //! cycled to only every `mute_ask_every_s`, so a change is still caught.
 
@@ -29,7 +35,7 @@ use serde_json::{json, Value};
 use super::{in_local, is_loser, norm, remote_command, Busy, REMOTE_EVERY_S};
 use crate::config::Settings;
 use crate::library::{text, verb, Library};
-use crate::recorder::{cut, echoed, field, raw, refused, Recorder};
+use crate::recorder::{cut, echoed, field, raw, refused, split_answers, Recorder};
 use crate::rig::LeafValue;
 use crate::topic::READING;
 
@@ -51,10 +57,72 @@ pub struct Measure {
     pub func: String,
     pub q: String,
     pub unit: String,
+    /// UTOPIA only: each reading in it — its name, how many queries it asks, its fields
+    /// (name, unit). Empty for a single MEASure query.
+    pub readings: Vec<Reading>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reading {
+    pub name: String,
+    pub queries: usize,
+    pub fields: Vec<(String, String)>,
+}
+
+/// The model's generated UTOPIA, when its table marks any reading.
+pub fn utopia(endpoints: &Value) -> Option<Measure> {
+    let ep = endpoints.get("nab")?.get("UTOPIA")?;
+    let q = text(ep, "scpi").trim().to_string();
+    let u = ep.get("utopia")?;
+    let asks: Vec<String> = u.get("asks")?.as_array()?.iter().filter_map(|a| a.as_str().map(String::from)).collect();
+    let listed = ep.get("returns")?.get("readings")?.as_array()?;
+    if q.is_empty() || q.contains('<') || asks.len() != listed.len() {
+        return None;
+    }
+    let readings = listed.iter().zip(&asks).map(|(r, ask)| Reading {
+        name: text(r, "command"),
+        queries: ask.split(';').filter(|p| p.trim().ends_with('?')).count(),
+        fields: r.get("fields").and_then(Value::as_array).map(|f| f.iter().map(|f| (text(f, "name"), text(f, "unit"))).collect()).unwrap_or_default(),
+    }).collect();
+    Some(Measure { func: "UTOPIA".into(), q, unit: String::new(), readings })
+}
+
+/// A UTOPIA answer as (leaf, value, unit), or why it cannot be read apart. Each reading
+/// takes its own queries' answers (split on `;`); a reading of ONE query answering several
+/// fields (`+0,+1.2E-9,+0.01`) is split on `,`.
+pub fn utopia_leaves(m: &Measure, raw: &str) -> Result<Vec<(String, String, String)>, String> {
+    let answers = split_answers(raw);
+    let want: usize = m.readings.iter().map(|r| r.queries).sum();
+    if answers.len() != want {
+        return Err(format!("{} answers to {} queries", answers.len(), want));
+    }
+    let mut out = Vec::new();
+    let mut at = 0;
+    for r in &m.readings {
+        let mine = &answers[at..at + r.queries];
+        at += r.queries;
+        let parts: Vec<String> = if mine.len() == r.fields.len() {
+            mine.to_vec()
+        } else if mine.len() == 1 {
+            mine[0].split(',').map(|p| p.trim().to_string()).collect()
+        } else {
+            Vec::new()
+        };
+        if parts.len() != r.fields.len() {
+            return Err(format!("{}: {} values for {} fields", r.name, parts.len(), r.fields.len()));
+        }
+        for ((name, unit), v) in r.fields.iter().zip(parts) {
+            out.push((format!("{READING}/UTOPIA/{}/{name}", r.name), v, unit.clone()));
+        }
+    }
+    Ok(out)
 }
 
 /// Every MEASure query the model declares, once each, in the front panel's order.
 pub fn measurements(endpoints: &Value) -> Vec<Measure> {
+    if let Some(u) = utopia(endpoints) {
+        return vec![u];
+    }
     static MEAS: OnceLock<Regex> = OnceLock::new();
     static ARGS: OnceLock<Regex> = OnceLock::new();
     let meas = MEAS.get_or_init(|| Regex::new(r"(?i)^:?MEAS").unwrap());
@@ -91,7 +159,7 @@ pub fn measurements(endpoints: &Value) -> Vec<Measure> {
                 } else {
                     declared
                 };
-                out.push(Measure { func, q: short, unit });
+                out.push(Measure { func, q: short, unit, readings: Vec::new() });
             }
         }
     }
@@ -167,7 +235,7 @@ impl RoundRobin {
         let skip = &self.skip;
         let cycle: Vec<Measure> = measurements(&endpoints).into_iter().filter(|m| !skip.is_match(&m.q)).collect();
         let lost: BTreeSet<String> = rec.store.as_ref().map(|s| s.known(device)).unwrap_or_default().into_iter().filter(|r| !r.1).map(|r| r.0).collect();
-        let why = if cycle.is_empty() { Some("its library file declares no MEASure query".to_string()) } else { None };
+        let why = if cycle.is_empty() { Some("its library file declares no MEASure query and no UTOPIA".to_string()) } else { None };
         self.units.insert(device.to_string(), Unit {
             cycle: cycle.into_iter().filter(|c| !lost.contains(&norm(&c.q))).collect(),
             i: 0, inflight: None, sent: 0.0, next: now, backoff: 0.0, remote: remote_command(&endpoints), remote_at: 0.0,
@@ -241,7 +309,12 @@ impl RoundRobin {
         }
         let said = refused(env).map(|e| e.join(" | ")).unwrap_or_default();
         let error = field(env, "error");
-        if let (Some(r), None) = (raw(env), &error) {
+        if let (Some(r), None, false) = (raw(env), &error, m.readings.is_empty()) {
+            match utopia_leaves(&m, r.trim()) {
+                Ok(leaves) => land_utopia(every, device, u, &m, leaves, now, rec),
+                Err(why) => Self::quiet(every, max_backoff, u, now, &why),
+            }
+        } else if let (Some(r), None) = (raw(env), &error) {
             land(every, device, u, &m, r.trim(), now, rec);
         } else if in_local(if said.is_empty() { error.as_deref().unwrap_or("") } else { &said })
             && u.remote.is_some() && now - u.remote_at > REMOTE_EVERY_S && rec.online
@@ -272,6 +345,30 @@ impl RoundRobin {
             (d.clone(), json!({"cycle": u.cycle.iter().map(|c| c.func.clone()).collect::<Vec<_>>(), "rounds": u.rounds, "last": u.last, "why": u.why}))
         }).collect::<serde_json::Map<_, _>>()})
     }
+}
+
+fn land_utopia(every: f64, device: &str, u: &mut Unit, m: &Measure, leaves: Vec<(String, String, String)>, now: f64, rec: &mut Recorder) {
+    let learned = norm(&m.q);
+    let mut first = u.rounds == 0 && !u.last.contains_key(&m.func);
+    for (leaf, v, unit) in leaves {
+        let v = v.trim().trim_matches('"').to_string();
+        let number = v.parse::<f64>().ok();
+        let value = LeafValue::Scalar { value: v.clone(), number, unit, command: m.q.clone() };
+        rec.rounded(device, &leaf, value, if first { Some(learned.as_str()) } else { None }, now);
+        first = false;
+        u.last.insert(leaf.trim_start_matches(&format!("{READING}/")).to_string(),
+                      number.filter(|n| n.is_finite()).map(|n| json!(n)).unwrap_or_else(|| json!(v)));
+    }
+    u.last.insert(m.func.clone(), json!(now));
+    u.i += 1;
+    if u.i >= u.cycle.len() {
+        u.i = 0;
+        u.rounds += 1;
+    }
+    u.inflight = None;
+    u.next = now + every;
+    u.backoff = 0.0;
+    u.why = None;
 }
 
 fn land(every: f64, device: &str, u: &mut Unit, m: &Measure, raw: &str, now: f64, rec: &mut Recorder) {
@@ -322,6 +419,49 @@ mod tests {
 
     fn last_write(rec: &Recorder) -> String {
         String::from_utf8(rec.out.iter().rev().find(|o| o.topic.ends_with("/Write")).unwrap().payload.clone()).unwrap()
+    }
+
+    const SCOPE: &str = "visa/Oscilloscope/54641D/Dev716";
+
+    fn scope_lib() -> Library {
+        let a1 = ":MEASure:SOURce CHANnel1;:MEASure:VPP?;:MEASure:FREQuency?";
+        let a2 = ":MEASure:SOURce CHANnel2;:MEASure:VPP?;:MEASure:FREQuency?";
+        let f = json!([{"name": "vpp", "unit": "V"}, {"name": "freq", "unit": "Hz"}]);
+        fixture(&[("Oscilloscope", "54641D", json!({"endpoints": {
+            "get": {"Get_Measure_Show": {"scpi": ":MEASure:SHOW?"}},
+            "nab": {"UTOPIA": {"scpi": format!("{a1};{a2}"),
+                "returns": {"readings": [{"command": "measure_1", "fields": f}, {"command": "measure_2", "fields": f}]},
+                "utopia": {"asks": [a1, a2]}}}
+        }}))])
+    }
+
+    #[test]
+    fn a_scope_cycles_its_utopia_channel_sweep_not_its_meas_singles() {
+        let mut rec = recorder();
+        rec.ingest(0.0, SCOPE, "status", b"online", false);
+        let lib = scope_lib();
+        let mut s = Settings::defaults();
+        assert!(s.round_robin_families.iter().any(|f| f == "Oscilloscope"), "scopes are in the round robin");
+        s.round_robin_families = vec!["Oscilloscope".into()];
+        let mut rr = RoundRobin::new(&s);
+        rr.tick(&mut rec, &lib, &Busy::new(), 1.0);
+        let q = last_write(&rec);
+        assert!(q.starts_with(":MEASure:SOURce CHANnel1;") && q.contains("CHANnel2"), "{q}");
+        assert!(rr.reply(SCOPE, &json!({"command": q, "raw": "+1.2E+00;+1.0E+03;+9.9E+37;+5.0E+02"}), 1.1, &mut rec));
+        let leaf = |l: &str| serde_json::from_str::<Value>(&rec.rigs[SCOPE][l].text()).unwrap();
+        assert_eq!(leaf("Reading/UTOPIA/measure_1/vpp")["value"], json!(1.2));
+        assert_eq!(leaf("Reading/UTOPIA/measure_2/freq")["unit"], "Hz");
+        assert_eq!(rr.units[SCOPE].cycle.len(), 1);
+    }
+
+    #[test]
+    fn a_utopia_reading_of_one_query_splits_its_commas() {
+        let m = Measure { func: "UTOPIA".into(), q: ":TRIG;*WAI;:FETC?".into(), unit: String::new(), readings: vec![Reading {
+            name: "Measure_Reading".into(), queries: 1,
+            fields: vec![("status".into(), String::new()), ("primary".into(), "F".into()), ("secondary".into(), String::new())] }] };
+        let l = utopia_leaves(&m, "+0,+1.5E-09,+2.0E-03").unwrap();
+        assert_eq!(l[1], ("Reading/UTOPIA/Measure_Reading/primary".into(), "+1.5E-09".into(), "F".into()));
+        assert!(utopia_leaves(&m, "+0;+1").is_err());
     }
 
     #[test]

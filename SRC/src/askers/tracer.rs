@@ -23,7 +23,17 @@
 //! `Trace/<source>` leaf from `sweep.rs`, asked the same way — one exchange in
 //! flight, behind the same busy gate, filled into the same Rig slot.
 //! The transfer settings are the only thing it sets; they choose what the next
-//! transfer sends, not what the scope acquires or shows.
+//! transfer sends, not what the scope acquires or shows — EXCEPT THE ZOOM LADDER.
+//!
+//! THE ZOOM LADDER (owner, 2026-11-12): "a forest brush tree branch leaf pore sort
+//! of zoom in on the signal … several zoom shots". Every `trace_zoom_every_s` the
+//! capture asks the scope's timebase range with its shown channels; the person's
+//! view is the forest; then for each further level the range goes `trace_zoom_factor`
+//! × tighter (`:TIM:RANG r;:DIG CHAN1,…;:TIM:RANG?` — the scope says the range it
+//! really took), each shown channel is read, and lands as `Trace/Zoom/<level>/CHAN<n>`
+//! with `zoom`, `level` and `range` in it. A range the scope will not go below ends
+//! the ladder there. Last, ALWAYS — after a failure too — the scope gets its own
+//! range back and `:RUN`. The spellings are the model's library's.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::OnceLock;
@@ -92,6 +102,51 @@ pub fn trace_doc(source: &str, pre: &Map<String, Value>, data: &[u8]) -> Value {
            "preamble": pre})
 }
 
+/// The zoom ladder's commands, from the model's library: (range query, range set with
+/// `{}` for the value, digitize with `{}` for the sources, run).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ZoomCmds {
+    pub range_q: String,
+    pub range_set: String,
+    pub digitize: String,
+    pub run: String,
+}
+
+/// The zoom ladder's commands a model declares, or None (no ladder).
+pub fn zoom_commands(endpoints: &Value) -> Option<ZoomCmds> {
+    static RQ: OnceLock<Regex> = OnceLock::new();
+    static RS: OnceLock<Regex> = OnceLock::new();
+    static DIG: OnceLock<Regex> = OnceLock::new();
+    static RUN: OnceLock<Regex> = OnceLock::new();
+    let rq = RQ.get_or_init(|| Regex::new(r"(?i)^:?TIM(ebase)?:RANG(e)?\?$").unwrap());
+    let rs = RS.get_or_init(|| Regex::new(r"(?i)^(:?TIM(ebase)?:RANG(e)?) <[^>]+>$").unwrap());
+    let dig = DIG.get_or_init(|| Regex::new(r"(?i)^(:?DIG(itize)?) <[^>]+>$").unwrap());
+    let run = RUN.get_or_init(|| Regex::new(r"(?i)^:?RUN$").unwrap());
+    let mut z = ZoomCmds::default();
+    for v in ["get", "nab", "set", "do"] {
+        for (_n, ep) in verb(endpoints, v) {
+            let q = text(ep, "scpi").trim().to_string();
+            if z.range_q.is_empty() && rq.is_match(&q) {
+                z.range_q = rooted(&q);
+            }
+            if z.range_set.is_empty() {
+                if let Some(c) = rs.captures(&q) {
+                    z.range_set = format!("{} {{}}", rooted(&c[1]));
+                }
+            }
+            if z.digitize.is_empty() {
+                if let Some(c) = dig.captures(&q) {
+                    z.digitize = format!("{} {{}}", rooted(&c[1]));
+                }
+            }
+            if z.run.is_empty() && run.is_match(&q) {
+                z.run = rooted(&q);
+            }
+        }
+    }
+    (!z.range_q.is_empty() && !z.range_set.is_empty() && !z.digitize.is_empty() && !z.run.is_empty()).then_some(z)
+}
+
 #[derive(Debug, Default)]
 struct Unit {
     data: String,
@@ -111,6 +166,14 @@ struct Unit {
     /// A swept box (sweep.rs) rather than a scope.
     sweep: Option<Sweep>,
     span: Option<(f64, f64)>,
+    /// The zoom ladder's commands (None: this model takes no ladder).
+    zoom: Option<ZoomCmds>,
+    zoom_next: f64,
+    /// While a ladder runs: the person's own range, given back at the end.
+    zoom_from: Option<f64>,
+    /// The range the scope took at the level being read (the last zoom answer).
+    zoom_range: Option<f64>,
+    zooms: u64,
 }
 
 struct Cfg {
@@ -118,6 +181,9 @@ struct Cfg {
     timeout: f64,
     points: usize,
     max_backoff: f64,
+    zoom: Vec<String>,
+    zoom_every: f64,
+    zoom_factor: f64,
 }
 
 pub struct Tracer {
@@ -130,7 +196,8 @@ pub struct Tracer {
 impl Tracer {
     pub fn new(s: &Settings) -> Self {
         Tracer {
-            cfg: Cfg { every: s.trace_every_s, timeout: s.trace_timeout_s, points: s.trace_points, max_backoff: s.nab_max_backoff_s },
+            cfg: Cfg { every: s.trace_every_s, timeout: s.trace_timeout_s, points: s.trace_points, max_backoff: s.nab_max_backoff_s,
+                       zoom: s.trace_zoom.clone(), zoom_every: s.trace_zoom_every_s, zoom_factor: s.trace_zoom_factor },
             overrides: s.trace_devices.clone(),
             units: BTreeMap::new(),
             none: BTreeSet::new(),
@@ -151,7 +218,8 @@ impl Tracer {
         let swept = if off || !device.starts_with("visa/") { None } else { sweep_commands(&lib.endpoints(device)) };
         match (cmds, swept) {
             (Some((data, pre)), _) if n > 0 => {
-                self.units.insert(device.to_string(), Unit { data, pre, channels: n, next: now, ..Default::default() });
+                let zoom = if self.cfg.zoom.len() > 1 { zoom_commands(&lib.endpoints(device)) } else { None };
+                self.units.insert(device.to_string(), Unit { data, pre, channels: n, next: now, zoom, zoom_next: now, ..Default::default() });
             }
             (_, Some(sweep)) => {
                 self.units.insert(device.to_string(), Unit { sweep: Some(sweep), next: now, ..Default::default() });
@@ -170,7 +238,7 @@ impl Tracer {
         let cfg = &self.cfg;
         for (device, u) in self.units.iter_mut() {
             if u.inflight.is_some() && now - u.sent > cfg.timeout {
-                failed(cfg, u, now, "no reply");
+                failed_on(cfg, Some((device.as_str(), &mut *rec)), u, now, "no reply");
             }
             if u.inflight.is_none() && now >= u.next {
                 if busy.contains(device) {
@@ -185,8 +253,13 @@ impl Tracer {
                         steps
                     }
                     None => {
-                        let show = (1..=u.channels).map(|i| format!(":CHAN{i}:DISP?")).collect::<Vec<_>>().join(";");
-                        VecDeque::from([("shown".to_string(), show)])
+                        let mut show = (1..=u.channels).map(|i| format!(":CHAN{i}:DISP?")).collect::<Vec<_>>().join(";");
+                        let mut kind = "shown".to_string();
+                        if let Some(z) = u.zoom.as_ref().filter(|_| now >= u.zoom_next) {
+                            show = format!("{show};{}", z.range_q); // the person's own range, given back after
+                            kind = "shown+range".to_string();
+                        }
+                        VecDeque::from([(kind, show)])
                     }
                 };
                 u.got.clear();
@@ -214,11 +287,16 @@ impl Tracer {
                 .iter()
                 .map(|(d, u)| {
                     let every = if u.in_row == 0 { self.cfg.every } else { backoff(self.cfg.every, u.in_row, self.cfg.max_backoff) };
-                    (d.clone(), json!({"every_s": every, "traces": u.traces, "failures": u.failures, "last": u.last, "why": u.why, "channels": u.channels}))
+                    (d.clone(), json!({"every_s": every, "traces": u.traces, "failures": u.failures, "last": u.last, "why": u.why, "channels": u.channels,
+                                       "zoom": u.zoom.is_some().then(|| json!({"levels": self.cfg.zoom, "every_s": self.cfg.zoom_every, "ladders": u.zooms}))}))
                 })
                 .collect(),
         )
     }
+}
+
+fn give_back_cmd(z: &ZoomCmds, r0: f64) -> String {
+    format!("{};{}", z.range_set.replace("{}", &format!("{r0:E}")), z.run)
 }
 
 fn send(cfg: &Cfg, device: &str, u: &mut Unit, rec: &mut Recorder, now: f64) {
@@ -232,7 +310,22 @@ fn send(cfg: &Cfg, device: &str, u: &mut Unit, rec: &mut Recorder, now: f64) {
     u.sent = now;
 }
 
+/// The person's own range back, and the scope running — the end of every ladder.
+fn give_back(u: &mut Unit) -> Option<String> {
+    let (z, r) = (u.zoom.as_ref()?, u.zoom_from.take()?);
+    u.zoom_range = None;
+    Some(format!("{};{}", z.range_set.replace("{}", &format!("{r:E}")), z.run))
+}
+
 fn failed(cfg: &Cfg, u: &mut Unit, now: f64, why: &str) {
+    failed_on(cfg, None, u, now, why)
+}
+
+fn failed_on(cfg: &Cfg, device: Option<(&str, &mut Recorder)>, u: &mut Unit, now: f64, why: &str) {
+    // a ladder broken off still gives the scope its own range back (no answer is waited for)
+    if let (Some(back), Some((device, rec))) = (give_back(u), device) {
+        rec.write(device, &back);
+    }
     u.inflight = None;
     u.steps.clear();
     u.pending = None;
@@ -245,7 +338,7 @@ fn failed(cfg: &Cfg, u: &mut Unit, now: f64, why: &str) {
 fn answered(cfg: &Cfg, device: &str, u: &mut Unit, env: &Value, now: f64, rec: &mut Recorder) {
     let Some((kind, _)) = u.inflight.take() else { return };
     if let Some(e) = field(env, "error") {
-        return failed(cfg, u, now, &e);
+        return failed_on(cfg, Some((device, rec)), u, now, &e);
     }
     let raw = env.get("raw").and_then(Value::as_str).unwrap_or("").to_string();
     if kind == "span" {
@@ -259,14 +352,51 @@ fn answered(cfg: &Cfg, device: &str, u: &mut Unit, env: &Value, now: f64, rec: &
                 u.got.insert(format!("Trace/{}", sw.source), doc.to_string());
             }
         }
-    } else if kind == "shown" {
-        for (i, v) in split_answers(&raw).iter().enumerate() {
-            if matches!(v.trim(), "1" | "ON" | "+1") {
-                let src = format!("CHAN{}", i + 1);
-                u.steps.push_back((format!("pre:{src}"), format!(":WAV:SOUR {src};:WAV:FORM BYTE;:WAV:POIN {};{}", cfg.points, u.pre)));
-                u.steps.push_back((format!("data:{src}"), u.data.clone()));
+    } else if kind == "shown" || kind == "shown+range" {
+        let answers = split_answers(&raw);
+        let shown: Vec<String> = answers.iter().take(u.channels).enumerate()
+            .filter(|(_, v)| matches!(v.trim(), "1" | "ON" | "+1"))
+            .map(|(i, _)| format!("CHAN{}", i + 1))
+            .collect();
+        let read = |u: &mut Unit, tag: &str| {
+            for src in &shown {
+                u.steps.push_back((format!("pre:{src}{tag}"), format!(":WAV:SOUR {src};:WAV:FORM BYTE;:WAV:POIN {};{}", cfg.points, u.pre)));
+                u.steps.push_back((format!("data:{src}{tag}"), u.data.clone()));
             }
+        };
+        read(u, "");
+        let from = answers.get(u.channels).and_then(|r| r.trim().parse::<f64>().ok()).filter(|r| r.is_finite() && *r > 0.0);
+        if let (true, Some(r0), Some(z), false) = (kind == "shown+range", from, u.zoom.clone(), shown.is_empty()) {
+            u.zoom_from = Some(r0);
+            u.zoom_next = now + cfg.zoom_every;
+            for (i, level) in cfg.zoom.iter().enumerate().skip(1) {
+                let r = r0 / cfg.zoom_factor.powi(i as i32);
+                let shot = format!("{};{};{}", z.range_set.replace("{}", &format!("{r:E}")), z.digitize.replace("{}", &shown.join(",")), z.range_q);
+                u.steps.push_back((format!("zoom:{level}"), shot));
+                read(u, &format!("@{level}"));
+            }
+            u.steps.push_back(("restore".to_string(), format!("{};{}", give_back_cmd(&z, r0), z.range_q)));
+        } else if kind == "shown+range" {
+            u.zoom_next = now + cfg.zoom_every; // nothing shown, or no range said: next time
         }
+    } else if let Some(level) = kind.strip_prefix("zoom:") {
+        let took = split_answers(&raw).last().and_then(|r| r.trim().parse::<f64>().ok());
+        let floor = matches!((took, u.zoom_range), (Some(t), Some(prev)) if t >= prev * 0.99);
+        if took.is_none() || floor {
+            // the scope will not go tighter (or said nothing): the ladder ends here
+            while u.steps.front().map(|s| s.0 != "restore").unwrap_or(false) {
+                u.steps.pop_front();
+            }
+            if took.is_none() {
+                u.why = Some(format!("zoom {level}: the scope did not say its range"));
+            }
+        } else {
+            u.zoom_range = took;
+        }
+    } else if kind == "restore" {
+        u.zoom_from = None;
+        u.zoom_range = None;
+        u.zooms += 1;
     } else if let Some(src) = kind.strip_prefix("pre:") {
         u.pending = Some((src.to_string(), preamble(&raw)));
     } else if let Some(src) = kind.strip_prefix("data:") {
@@ -275,7 +405,24 @@ fn answered(cfg: &Cfg, device: &str, u: &mut Unit, env: &Value, now: f64, rec: &
         let data = base64::engine::general_purpose::STANDARD.decode(clean.as_bytes()).unwrap_or_default();
         if let Some((psrc, pre)) = &u.pending {
             if !data.is_empty() && psrc == src {
-                u.got.insert(format!("Trace/{src}"), trace_doc(src, pre, &data).to_string());
+                match src.split_once('@') {
+                    Some((chan, level)) => {
+                        let mut doc = trace_doc(chan, pre, &data);
+                        doc["zoom"] = json!(level);
+                        doc["level"] = json!(cfg.zoom.iter().position(|l| l == level).unwrap_or(0));
+                        doc["range"] = json!(u.zoom_range);
+                        u.got.insert(format!("Trace/Zoom/{level}/{chan}"), doc.to_string());
+                    }
+                    None => {
+                        let mut doc = trace_doc(src, pre, &data);
+                        if u.zoom_from.is_some() {
+                            doc["zoom"] = json!(cfg.zoom.first());
+                            doc["level"] = json!(0);
+                            doc["range"] = json!(u.zoom_from);
+                        }
+                        u.got.insert(format!("Trace/{src}"), doc.to_string());
+                    }
+                }
             }
         }
         u.pending = None;
@@ -362,6 +509,81 @@ mod tests {
         // the golden rule holds for a swept box too: busy waits, one exchange at a time
         t.tick(&mut rec, &lib, &[VNA.to_string()].into(), 100.0);
         assert!(t.inflight().next().is_none());
+    }
+
+    fn zoom_lib() -> Library {
+        fixture(&[("Oscilloscope", "54641D", json!({"channels": 2, "endpoints": {
+            "get": {"Get_Data": {"scpi": "WAVeform:DATA?"}, "Get_Pre": {"scpi": ":WAV:PRE?"}, "Get_Timebase_Range": {"scpi": ":TIMebase:RANGe?"}},
+            "set": {"Set_Timebase_Range": {"scpi": ":TIMebase:RANGe <value>"}},
+            "do": {"Digitize_Channel": {"scpi": "DIGitize <chan>"}, "Run": {"scpi": ":RUN"}}
+        }}))])
+    }
+
+    fn settings_zoom(levels: &[&str]) -> Settings {
+        let mut s = Settings::defaults();
+        s.trace_zoom = levels.iter().map(|l| l.to_string()).collect();
+        s
+    }
+
+    fn answer_data(t: &mut Tracer, rec: &mut Recorder, now: f64) {
+        let pre = last_write(rec);
+        feed(t, rec, json!({"command": pre, "raw": "0,0,3,1,1e-6,-5e-4,0,0.01,0,128"}), now);
+        feed(t, rec, json!({"command": ":WAVeform:DATA?", "block": {"base64": "AQID"}}), now + 0.01);
+    }
+
+    #[test]
+    fn the_ladder_commands_come_from_the_library() {
+        let z = zoom_commands(&zoom_lib().endpoints(DEV)).unwrap();
+        assert_eq!(z.range_set, ":TIMebase:RANGe {}");
+        assert_eq!(z.digitize, ":DIGitize {}");
+        assert_eq!(z.run, ":RUN");
+        assert!(zoom_commands(&lib().endpoints(DEV)).is_none(), "no timebase in the library: no ladder");
+    }
+
+    #[test]
+    fn a_scope_capture_zooms_forest_to_pore_and_gives_its_range_back() {
+        let mut rec = recorder();
+        rec.ingest(0.0, DEV, "Reading/x", b"1", false);
+        let lib = zoom_lib();
+        let mut t = Tracer::new(&settings_zoom(&["forest", "brush", "tree"]));
+        t.tick(&mut rec, &lib, &Busy::new(), 1.0);
+        assert_eq!(last_write(&rec), ":CHAN1:DISP?;:CHAN2:DISP?;:TIMebase:RANGe?");
+        feed(&mut t, &mut rec, json!({"command": ":CHAN1:DISP?;:CHAN2:DISP?;:TIMebase:RANGe?", "raw": "1;0;+1.0E-03"}), 1.1);
+        answer_data(&mut t, &mut rec, 1.2); // forest: the person's own view
+        assert_eq!(last_write(&rec), ":TIMebase:RANGe 1E-4;:DIGitize CHAN1;:TIMebase:RANGe?");
+        { let q = last_write(&rec); feed(&mut t, &mut rec, json!({"command": q, "raw": "+1.0E-04"}), 1.3); }
+        answer_data(&mut t, &mut rec, 1.4); // brush
+        assert_eq!(last_write(&rec), ":TIMebase:RANGe 1E-5;:DIGitize CHAN1;:TIMebase:RANGe?");
+        { let q = last_write(&rec); feed(&mut t, &mut rec, json!({"command": q, "raw": "+1.0E-05"}), 1.5); }
+        answer_data(&mut t, &mut rec, 1.6); // tree
+        assert_eq!(last_write(&rec), ":TIMebase:RANGe 1E-3;:RUN;:TIMebase:RANGe?", "its own range back, running");
+        { let q = last_write(&rec); feed(&mut t, &mut rec, json!({"command": q, "raw": "+1.0E-03"}), 1.7); }
+        let doc = |l: &str| { let LeafValue::Text(d) = &rec.rigs[DEV][l] else { panic!("{l}") }; serde_json::from_str::<Value>(d).unwrap() };
+        assert_eq!(doc("Trace/CHAN1")["zoom"], "forest");
+        assert_eq!(doc("Trace/Zoom/brush/CHAN1")["range"], json!(1e-4));
+        assert_eq!(doc("Trace/Zoom/tree/CHAN1")["level"], 2);
+        assert_eq!(t.units[DEV].zooms, 1);
+        // the next capture inside trace_zoom_every_s takes no ladder, and keeps the last one's shots
+        t.tick(&mut rec, &lib, &Busy::new(), 20.0);
+        assert_eq!(last_write(&rec), ":CHAN1:DISP?;:CHAN2:DISP?");
+        feed(&mut t, &mut rec, json!({"command": ":CHAN1:DISP?;:CHAN2:DISP?", "raw": "1;0"}), 20.1);
+        answer_data(&mut t, &mut rec, 20.2);
+        assert!(rec.rigs[DEV].contains_key("Trace/Zoom/tree/CHAN1"));
+    }
+
+    #[test]
+    fn a_broken_ladder_still_gives_the_scope_its_range_back() {
+        let mut rec = recorder();
+        rec.ingest(0.0, DEV, "Reading/x", b"1", false);
+        let lib = zoom_lib();
+        let mut t = Tracer::new(&settings_zoom(&["forest", "brush"]));
+        t.tick(&mut rec, &lib, &Busy::new(), 1.0);
+        feed(&mut t, &mut rec, json!({"command": ":CHAN1:DISP?;:CHAN2:DISP?;:TIMebase:RANGe?", "raw": "1;1;+2.0E-03"}), 1.1);
+        answer_data(&mut t, &mut rec, 1.2);
+        answer_data(&mut t, &mut rec, 1.3);
+        assert_eq!(last_write(&rec), ":TIMebase:RANGe 2E-4;:DIGitize CHAN1,CHAN2;:TIMebase:RANGe?");
+        t.tick(&mut rec, &lib, &Busy::new(), 100.0); // the digitize never came back
+        assert_eq!(last_write(&rec), ":TIMebase:RANGe 2E-3;:RUN");
     }
 
     #[test]

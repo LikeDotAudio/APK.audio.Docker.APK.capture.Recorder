@@ -483,7 +483,9 @@ impl Recorder {
             f.insert(k, now);
         }
         let rig = self.rigs.entry(device.to_string()).or_default();
-        rig.retain(|k, _| !k.starts_with("Trace/") || leaves.contains_key(k));
+        // a capture without its zoom ladder keeps the last ladder's shots (they are timestamped)
+        let laddered = leaves.keys().any(|l| l.starts_with("Trace/Zoom/"));
+        rig.retain(|k, _| !k.starts_with("Trace/") || leaves.contains_key(k) || (!laddered && k.starts_with("Trace/Zoom/")));
         rig.extend(leaves.iter().map(|(k, v)| (k.clone(), LeafValue::Text(v.clone()))));
         let kept: Vec<(&String, &String)> = leaves.iter().filter(|(l, t)| self.keep_value(device, l, Some(t), now)).collect();
         if let Some(st) = &mut self.store {

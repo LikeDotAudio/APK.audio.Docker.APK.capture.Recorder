@@ -166,6 +166,9 @@ struct Unit {
     /// A swept box (sweep.rs) rather than a scope.
     sweep: Option<Sweep>,
     span: Option<(f64, f64)>,
+    /// The step given up on at its timeout, with the steps after it: a shared GPIB gateway
+    /// with a long queue answers late, and a late answer resumes the capture.
+    late: Option<((String, String), VecDeque<(String, String)>, Option<(String, Map<String, Value>)>, BTreeMap<String, String>)>,
     /// The zoom ladder's commands (None: this model takes no ladder).
     zoom: Option<ZoomCmds>,
     zoom_next: f64,
@@ -272,8 +275,19 @@ impl Tracer {
     pub fn claims(&mut self, device: &str, payload: &[u8], now: f64, rec: &mut Recorder) -> bool {
         let cfg = &self.cfg;
         let Some(u) = self.units.get_mut(device) else { return false };
-        let Some((_, cmd)) = &u.inflight else { return false };
         let Ok(env) = serde_json::from_slice::<Value>(payload) else { return false };
+        // A LATE ANSWER resumes the capture it belonged to, when nothing newer is in flight.
+        if u.inflight.is_none() && env.is_object() && u.late.as_ref().is_some_and(|l| echoed(&env) == l.0 .1) {
+            let (step, steps, pending, got) = u.late.take().unwrap();
+            u.inflight = Some(step);
+            u.steps = steps;
+            u.pending = pending;
+            u.got = got;
+            u.sent = now;
+            answered(cfg, device, u, &env, now, rec);
+            return true;
+        }
+        let Some((_, cmd)) = &u.inflight else { return false };
         if !env.is_object() || echoed(&env) != *cmd {
             return false;
         }
@@ -323,6 +337,12 @@ fn failed(cfg: &Cfg, u: &mut Unit, now: f64, why: &str) {
 
 fn failed_on(cfg: &Cfg, device: Option<(&str, &mut Recorder)>, u: &mut Unit, now: f64, why: &str) {
     // a ladder broken off still gives the scope its own range back (no answer is waited for)
+    // never mid-ladder: its range has just been given back, so the shots after would lie
+    if why == "no reply" && u.zoom_from.is_none() {
+        if let Some(step) = u.inflight.clone() {
+            u.late = Some((step, u.steps.clone(), u.pending.clone(), u.got.clone()));
+        }
+    }
     if let (Some(back), Some((device, rec))) = (give_back(u), device) {
         rec.write(device, &back);
     }
@@ -584,6 +604,21 @@ mod tests {
         assert_eq!(last_write(&rec), ":TIMebase:RANGe 2E-4;:DIGitize CHAN1,CHAN2;:TIMebase:RANGe?");
         t.tick(&mut rec, &lib, &Busy::new(), 100.0); // the digitize never came back
         assert_eq!(last_write(&rec), ":TIMebase:RANGe 2E-3;:RUN");
+    }
+
+    #[test]
+    fn a_late_answer_resumes_the_capture() {
+        let mut rec = recorder();
+        rec.ingest(0.0, DEV, "Reading/x", b"1", false);
+        let lib = lib();
+        let mut t = Tracer::new(&Settings::defaults());
+        t.tick(&mut rec, &lib, &Busy::new(), 1.0);
+        t.tick(&mut rec, &lib, &Busy::new(), 40.0); // given up on
+        assert!(t.inflight().next().is_none());
+        assert!(feed(&mut t, &mut rec, json!({"command": ":CHAN1:DISP?;:CHAN2:DISP?", "raw": "1;0"}), 70.0), "a minute late");
+        assert_eq!(last_write(&rec), ":WAV:SOUR CHAN1;:WAV:FORM BYTE;:WAV:POIN 1000;:WAV:PRE?");
+        answer_data(&mut t, &mut rec, 70.1);
+        assert!(rec.rigs[DEV].contains_key("Trace/CHAN1"));
     }
 
     #[test]

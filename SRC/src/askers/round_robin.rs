@@ -190,6 +190,9 @@ struct Unit {
     why: Option<String>,
     /// function -> when a MUTED one was last cycled to
     mute_asked: BTreeMap<String, f64>,
+    /// The ask given up on at its timeout: its answer may still come (a shared GPIB gateway
+    /// with a long queue — a KOMAND refresh after a restart — answers minutes late).
+    late: Option<Measure>,
 }
 
 pub struct RoundRobin {
@@ -239,11 +242,14 @@ impl RoundRobin {
         self.units.insert(device.to_string(), Unit {
             cycle: cycle.into_iter().filter(|c| !lost.contains(&norm(&c.q))).collect(),
             i: 0, inflight: None, sent: 0.0, next: now, backoff: 0.0, remote: remote_command(&endpoints), remote_at: 0.0,
-            rounds: 0, last: BTreeMap::new(), why, mute_asked: BTreeMap::new(),
+            rounds: 0, last: BTreeMap::new(), why, mute_asked: BTreeMap::new(), late: None,
         });
     }
 
     fn quiet(every: f64, max_backoff: f64, u: &mut Unit, now: f64, why: &str) {
+        if why == "no answer" {
+            u.late = u.inflight.clone();
+        }
         let doubled = if u.backoff * 2.0 == 0.0 { every * 2.0 } else { u.backoff * 2.0 };
         u.backoff = max_backoff.min(every.max(doubled));
         u.inflight = None;
@@ -303,6 +309,27 @@ impl RoundRobin {
     pub fn reply(&mut self, device: &str, env: &Value, now: f64, rec: &mut Recorder) -> bool {
         let (every, max_backoff) = (self.every, self.max_backoff);
         let Some(u) = self.units.get_mut(device) else { return false };
+        // A LATE ANSWER to the ask given up on is still the unit's measurement: kept, and the
+        // round goes on from where it is (nothing else is changed by it).
+        if let Some(m) = u.late.clone().filter(|m| echoed(env) == m.q && u.inflight.as_ref().is_none_or(|i| i.q != m.q)) {
+            u.late = None;
+            if let (Some(r), None) = (raw(env), field(env, "error")) {
+                let leaves = if m.readings.is_empty() {
+                    let first = r.trim().split(',').next().unwrap_or("").trim().trim_matches('"').to_string();
+                    vec![(leaf_of(&m.func), first, m.unit.clone())]
+                } else {
+                    utopia_leaves(&m, r.trim()).unwrap_or_default()
+                };
+                for (leaf, v, unit) in leaves {
+                    let number = v.parse::<f64>().ok();
+                    rec.rounded(device, &leaf, LeafValue::Scalar { value: v, number, unit, command: m.q.clone() }, None, now);
+                }
+                u.backoff = 0.0;
+                u.why = None;
+                u.next = u.next.min(now + every);
+            }
+            return true;
+        }
         let Some(m) = u.inflight.clone() else { return false };
         if echoed(env) != m.q {
             return false;
@@ -462,6 +489,18 @@ mod tests {
         let l = utopia_leaves(&m, "+0,+1.5E-09,+2.0E-03").unwrap();
         assert_eq!(l[1], ("Reading/UTOPIA/Measure_Reading/primary".into(), "+1.5E-09".into(), "F".into()));
         assert!(utopia_leaves(&m, "+0;+1").is_err());
+    }
+
+    #[test]
+    fn a_late_answer_after_the_timeout_is_still_kept() {
+        let (mut rr, mut rec, lib) = setup();
+        rr.tick(&mut rec, &lib, &Busy::new(), 1.0);
+        rr.tick(&mut rec, &lib, &Busy::new(), 40.0); // 30 s: given up on
+        assert!(rr.units[DEV].inflight.is_none());
+        assert!(rr.reply(DEV, &json!({"command": ":MEAS:VOLT:DC?", "raw": "+2.5E+00"}), 90.0, &mut rec), "the gateway answered a minute late");
+        let v = &rec.rigs[DEV]["Reading/RoundRobin/VOLT_DC"];
+        assert_eq!(serde_json::from_str::<Value>(&v.text()).unwrap()["value"], json!(2.5));
+        assert_eq!(rr.units[DEV].backoff, 0.0, "it answered: no more backing off");
     }
 
     #[test]

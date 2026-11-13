@@ -27,6 +27,13 @@ pub const RECORD_TOPIC: &str = "APK.audio/System/Protocols/capture-recorder/inco
 ///          until let go. The relay still serves a person's own write.
 pub const FOCUS_ROOT: &str = "APK.audio/System/Protocols/capture-recorder/incoming/focus";
 pub const KILL_ROOT: &str = "APK.audio/System/Protocols/capture-recorder/incoming/kill";
+/// Ⓡ ARM (owner 2026-11-12: "record should really capture only the ones with the record
+/// enabled … everything else should be a best effort when idle"): `{device, on: true,
+/// leaves: [...]}` — the unit (and those of its items; none listed = the whole track) armed.
+/// An armed unit is asked on its cadence; an unarmed one only while no armed unit has an
+/// exchange in flight. Empty payload disarms.
+pub const ARM_ROOT: &str = "APK.audio/System/Protocols/capture-recorder/incoming/arm";
+pub const ARM_FILTER: &str = "APK.audio/System/Protocols/capture-recorder/incoming/arm/+";
 pub const FOCUS_FILTER: &str = "APK.audio/System/Protocols/capture-recorder/incoming/focus/+";
 pub const KILL_FILTER: &str = "APK.audio/System/Protocols/capture-recorder/incoming/kill/+";
 
@@ -41,7 +48,7 @@ pub const REPEATS_TOPIC: &str = "APK.audio/System/Protocols/capture-recorder/inc
 
 /// Which control a topic is (`"focus"` / `"kill"`) and its device segment, else None.
 pub fn control_of(topic: &str) -> Option<(&'static str, String)> {
-    for (name, root) in [("focus", FOCUS_ROOT), ("kill", KILL_ROOT)] {
+    for (name, root) in [("focus", FOCUS_ROOT), ("kill", KILL_ROOT), ("arm", ARM_ROOT)] {
         if let Some(seg) = topic.strip_prefix(root).and_then(|r| r.strip_prefix('/')) {
             if !seg.is_empty() && !seg.contains('/') {
                 return Some((name, seg.to_string()));
@@ -170,6 +177,7 @@ mod tests {
         let seg = capture_segment("visa/DMM/34401A/DevttyUSB0");
         assert_eq!(control_of(&format!("{FOCUS_ROOT}/{seg}")), Some(("focus", seg.clone())));
         assert_eq!(control_of(&format!("{KILL_ROOT}/{seg}")), Some(("kill", seg.clone())));
+        assert_eq!(control_of(&format!("{ARM_ROOT}/{seg}")), Some(("arm", seg.clone())));
         assert_eq!(control_of(&format!("{KILL_ROOT}/a/b")), None);
         assert_eq!(control_of(RECORD_TOPIC), None);
         assert_eq!(control_of(MUTE_TOPIC), None);

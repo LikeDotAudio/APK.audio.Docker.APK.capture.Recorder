@@ -23,7 +23,7 @@ use apkaudio_capture_recorder::config::{Settings, Source};
 use apkaudio_capture_recorder::library::Library;
 use apkaudio_capture_recorder::recorder::Recorder;
 use apkaudio_capture_recorder::store::Store;
-use apkaudio_capture_recorder::topic::{FOCUS_FILTER, KILL_FILTER, MUTE_TOPIC, RECORD_TOPIC, RELAY_TOPIC, SOURCE_FILTER};
+use apkaudio_capture_recorder::topic::{ARM_FILTER, FOCUS_FILTER, KILL_FILTER, MUTE_TOPIC, RECORD_TOPIC, RELAY_TOPIC, SOURCE_FILTER};
 use rumqttc::{Event, Packet, QoS};
 
 const AGENT: &str = "capture-recorder";
@@ -126,6 +126,7 @@ fn main() {
                             let _ = client.try_subscribe(RECORD_TOPIC, QoS::AtLeastOnce);
                             let _ = client.try_subscribe(FOCUS_FILTER, QoS::AtLeastOnce); // F, retained per unit
                             let _ = client.try_subscribe(KILL_FILTER, QoS::AtLeastOnce); // K, retained per unit
+                            let _ = client.try_subscribe(ARM_FILTER, QoS::AtLeastOnce); // Ⓡ, retained per unit
                             let _ = client.try_subscribe(MUTE_TOPIC, QoS::AtLeastOnce); // MUTE / UNMUTE one reading
                             let _ = tx.send(Msg::Connected);
                         }

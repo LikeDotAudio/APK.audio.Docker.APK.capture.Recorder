@@ -21,6 +21,12 @@
 //!          (F = 4×, the sash any 1..10). A unit focused at scale × is read
 //!          every read_active_every_s / × — never sooner, still one in flight;
 //!          FOCUS_FULL_SCALE (10×) or no scale at all is back to back.
+//!   Ⓡ ARM  (owner 2026-11-12: "record should really capture only the ones with the
+//!          record enabled … everything else should be a best effort when idle")
+//!          an armed unit (or a FOCUSed one) is asked on its cadence; an UNARMED
+//!          one only while no armed unit has an exchange in flight — best effort,
+//!          when the bench is idle. What it says is still kept. Nothing armed:
+//!          the whole bench is idle-time, as before arming existed. KILL beats both.
 //!   KILL   the unit is in every asker's busy set (nothing of the recorder's own
 //!          is sent) and the recorder keeps nothing it says (Recorder::killed),
 //!          until K is let go. The relay still serves a person's own write. The
@@ -67,6 +73,10 @@ pub struct Bench {
     pub focus_scale: BTreeMap<String, f64>,
     /// F: unit key -> when its readers were last hurried (the pace of a scaled focus).
     paced: HashMap<String, f64>,
+    /// Ⓡ: capture segment -> unit key, as the retained ARM topics say.
+    pub arm: BTreeMap<String, String>,
+    /// Ⓡ: unit key -> its armed items (empty: the whole track).
+    pub arm_leaves: BTreeMap<String, BTreeSet<String>>,
     /// K: capture segment -> unit key (mirrored into `rec.killed`).
     pub kill: BTreeMap<String, String>,
     /// A control changed: say the status at the next tick, not in status_every_s.
@@ -74,6 +84,13 @@ pub struct Bench {
 }
 
 /// A FOCUS message's `scale` (the track's thickness), 1..FOCUS_FULL_SCALE; none or unreadable = full.
+/// An ARM message's armed items (`leaves`); none listed = the whole track.
+fn arm_leaves(payload: &[u8]) -> BTreeSet<String> {
+    serde_json::from_slice::<Value>(payload).ok()
+        .and_then(|v| v.get("leaves").and_then(Value::as_array).cloned())
+        .unwrap_or_default().iter().filter_map(Value::as_str).map(str::to_string).collect()
+}
+
 fn focus_scale(payload: &[u8]) -> f64 {
     serde_json::from_slice::<Value>(payload).ok()
         .and_then(|v| v.get("scale").and_then(Value::as_f64))
@@ -106,6 +123,8 @@ impl Bench {
             focus: BTreeMap::new(),
             focus_scale: BTreeMap::new(),
             paced: HashMap::new(),
+            arm: BTreeMap::new(),
+            arm_leaves: BTreeMap::new(),
             kill: BTreeMap::new(),
             say_soon: false,
         }
@@ -133,8 +152,28 @@ impl Bench {
             out.extend(self.relay.inflight().cloned());
             out.extend(self.relay.waiting().cloned()); // first in line: the askers yield to it
             out.extend(self.rec.killed.iter().cloned()); // KILLed: none of the recorder's own asks
+            // Ⓡ: while an armed unit has an exchange in flight, an unarmed one waits — best effort when idle
+            if self.armed_busy() {
+                out.extend(self.rec.rigs.keys().filter(|d| is_unit(d) && !self.armed(d)).cloned());
+            }
         }
         out
+    }
+
+    /// Whether this unit is armed (Ⓡ) — a FOCUSed one is too.
+    pub fn armed(&self, device: &str) -> bool {
+        self.arm.values().any(|d| d == device) || self.focused(device)
+    }
+
+    /// Whether any armed unit has an exchange in flight with any asker (the bench is not idle).
+    fn armed_busy(&self) -> bool {
+        let inflight = self.nabber.iter().flat_map(|a| a.inflight())
+            .chain(self.shooter.iter().flat_map(|a| a.inflight()))
+            .chain(self.reader.iter().flat_map(|a| a.inflight()))
+            .chain(self.rounder.iter().flat_map(|a| a.inflight()))
+            .chain(self.tracer.iter().flat_map(|a| a.inflight()))
+            .chain(self.relay.inflight());
+        inflight.into_iter().any(|d| self.armed(d))
     }
 
     /// Whether this unit is FOCUSed (and not KILLed: kill wins).
@@ -145,6 +184,25 @@ impl Bench {
     /// A retained FOCUS / KILL message.
     fn control(&mut self, which: &str, segment: String, payload: &[u8]) {
         let device = control_device(&segment, payload);
+        if which == "arm" {
+            let was = self.arm.get(&segment).cloned();
+            if let Some(w) = &was {
+                self.arm_leaves.remove(w);
+            }
+            match &device {
+                Some(d) => {
+                    self.arm.insert(segment, d.clone());
+                    self.arm_leaves.insert(d.clone(), arm_leaves(payload));
+                }
+                None => { self.arm.remove(&segment); }
+            }
+            if was != device {
+                println!("   Ⓡ [capture-recorder] {} {}", if device.is_some() { "ARMED" } else { "disarmed (best effort when idle):" },
+                         device.clone().or(was).unwrap_or_default());
+            }
+            self.say_soon = true;
+            return;
+        }
         let map = if which == "focus" { &mut self.focus } else { &mut self.kill };
         let was = map.get(&segment).cloned();
         match &device {
@@ -409,6 +467,7 @@ impl Bench {
             if !self.recording {
                 busy.extend(self.rec.rigs.keys().filter(|d| is_unit(d) && !self.focused(d)).cloned());
             }
+
             match who {
                 Who::Shoot => if let Some(a) = &mut self.shooter { a.tick(&mut self.rec, &self.lib, &busy, now) },
                 Who::Nab => if let Some(a) = &mut self.nabber { a.tick(&mut self.rec, &self.lib, &busy, now) },
@@ -431,6 +490,8 @@ impl Bench {
             // the track's thickness each focus is honoured at (FOCUS_FULL_SCALE = back to back)
             "focus_scale": self.focus.values().map(|d| (d.clone(), json!(self.focus_scale.get(d).copied().unwrap_or(FOCUS_FULL_SCALE)))).collect::<serde_json::Map<_, _>>(),
             "killed": self.rec.killed,
+            // Ⓡ: the armed units and their armed items ([] = the whole track); every other unit best effort when idle
+            "armed": self.arm.values().map(|d| (d.clone(), json!(self.arm_leaves.get(d).cloned().unwrap_or_default()))).collect::<serde_json::Map<_, _>>(),
             // TRUST: units in a gap (dead or unproven) — nothing of theirs is kept until they answer
             "offline": self.rec.gap.iter().map(|(d, (since, why))| (d.clone(), json!({"since": since, "why": why}))).collect::<serde_json::Map<_, _>>(),
             "skipped": self.rec.killed.iter().map(|d| (d.clone(), json!("KILL: not asked by RECORD, NAB ALL, READ ALWAYS, ROUND ROBIN or traces, and nothing it says is kept, until K is let go"))).collect::<serde_json::Map<_, _>>(),
@@ -805,6 +866,33 @@ mod tests {
         assert_eq!(super::focus_scale(br#"{"scale": 40}"#), super::FOCUS_FULL_SCALE);
         assert_eq!(super::focus_scale(br#"{"on": true}"#), super::FOCUS_FULL_SCALE);
         assert_eq!(super::focus_scale(br#"{"scale": 2.5}"#), 2.5);
+    }
+
+    /// Ⓡ ARM: while an armed unit has an exchange in flight, an unarmed one is not asked;
+    /// the moment the bench is idle it is. Nothing armed: everything asked as before.
+    #[test]
+    fn an_unarmed_unit_waits_while_an_armed_one_is_in_flight() {
+        let mut b = reading_bench();
+        const OTHER: &str = "visa/DMM/34401A/Dev8";
+        b.rec.store.as_mut().unwrap().learn(OTHER, ":READ?", true, None, 0.0);
+        b.feed(&format!("{PROTOCOLS_ROOT}/visa/Device/DMM/34401A/Dev8/status"), b"online", false, 0.5);
+        let topic = format!("{}/{}", crate::topic::ARM_ROOT, crate::topic::capture_segment(DEV));
+        b.feed(&topic, json!({"device": DEV, "on": true, "leaves": ["Reading/meter_reading/value"]}).to_string().as_bytes(), true, 0.6);
+        assert!(b.armed(DEV) && !b.armed(OTHER));
+        assert_eq!(b.status()["armed"][DEV], json!(["Reading/meter_reading/value"]));
+        let to = |b: &Bench, d: &str| b.rec.out.iter().filter(|o| o.topic.ends_with("/Write") && o.topic.contains(&d.replace("visa/", "visa/Device/"))).count();
+        // the armed unit's exchange already in flight (a person's write through the relay)
+        b.feed(RELAY_TOPIC, format!(r#"{{"device":"{DEV}","command":"*IDN?","by":"page"}}"#).as_bytes(), false, 0.9);
+        assert_eq!(to(&b, DEV), 1);
+        assert!(b.armed_busy());
+        b.tick(1.0);
+        assert_eq!(to(&b, OTHER), 0, "the unarmed one waits: an armed one is in flight");
+        b.feed(&format!("{PROTOCOLS_ROOT}/visa/Device/DMM/34401A/Dev7/Reply"), json!({"command": "*IDN?", "raw": "HP,34401A"}).to_string().as_bytes(), false, 1.1);
+        b.tick(2.0);
+        b.tick(3.0);
+        assert!(to(&b, OTHER) >= 1, "idle: best effort, asked now");
+        b.feed(&topic, b"", true, 2.1);
+        assert!(!b.armed(DEV));
     }
 
     /// FOCUS never starves another asker past its own rule: NAB ALL's turn

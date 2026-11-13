@@ -321,9 +321,13 @@ impl RoundRobin {
                     utopia_leaves(&m, r.trim()).unwrap_or_default()
                 };
                 for (leaf, v, unit) in leaves {
+                    let v = v.trim().trim_matches('"').to_string();
                     let number = v.parse::<f64>().ok();
+                    u.last.insert(leaf.trim_start_matches(&format!("{READING}/")).to_string(),
+                                  number.filter(|n| n.is_finite()).map(|n| json!(n)).unwrap_or_else(|| json!(v.clone())));
                     rec.rounded(device, &leaf, LeafValue::Scalar { value: v, number, unit, command: m.q.clone() }, None, now);
                 }
+                u.last.insert(format!("{} (late)", m.func), json!(now));
                 u.backoff = 0.0;
                 u.why = None;
                 u.next = u.next.min(now + every);
@@ -501,6 +505,7 @@ mod tests {
         let v = &rec.rigs[DEV]["Reading/RoundRobin/VOLT_DC"];
         assert_eq!(serde_json::from_str::<Value>(&v.text()).unwrap()["value"], json!(2.5));
         assert_eq!(rr.units[DEV].backoff, 0.0, "it answered: no more backing off");
+        assert_eq!(rr.status()["units"][DEV]["last"]["RoundRobin/VOLT_DC"], json!(2.5), "the status says it answered");
     }
 
     #[test]

@@ -8,5 +8,6 @@ How to use it and how it is built.
 | Page | What |
 |---|---|
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Architecture — CAPTURE.Recorder |
+| [INTERFACES.md](INTERFACES.md) | APK.audio.Docker.APK.capture.Recorder — interfaces and deployment |
 | [SMOKE.md](SMOKE.md) | Smoke test — CAPTURE.Recorder |
 <!-- /wiki:index -->

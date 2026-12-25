@@ -68,7 +68,7 @@ Image `capture-recorder:local`, container `Agent-CAPTURE_RECORDER`, user `10001:
 | Contract | Value | Kept at |
 |---|---|---|
 | Publishes `APK.audio/System/Log/capture-recorder/warn` | one log line when a unit starts to repeat, not retained | `src/repeats.rs:344-346` |
-| Reads `setups.sqlite` (`[captures] setups_file`) | table `setups` (`device`, `ts`, `doc`), written by WEB.OsApi; the newest document per device goes out as the `Setup` slot | `src/store.rs:294-300` |
+| Reads `setups.sqlite` (`[captures] setups_file`) | table `setups` (`device`, `ts`, `doc`), written by WEB.OsApi; the newest document per device goes out as the `Setup` slot | `src/store.rs` `latest_setups`, lines 296-308 |
 
 ## `config.ini` keys, `[captures]` (`src/config.rs`)
 
@@ -83,6 +83,69 @@ Image `capture-recorder:local`, container `Agent-CAPTURE_RECORDER`, user `10001:
 | Repeats and relay | `repeat_count`, `mute_proof_every_s`, `mute_ask_every_s`, `repeat_problem_ttl_s`, `relay_ttl_s`, `relay_timeout_s` |
 
 `APKOS_CAPTURES_<KEY>` replaces one key. The compose file passes `APK_MQTT_HOST=broker` and `APK_MQTT_PORT=1883`.
+
+## Messages read from the device plugins (`src/bench.rs`, `src/recorder.rs`, `src/topic.rs`)
+
+| Item | Fields or values | Kept at |
+|---|---|---|
+| Topic split | A `Reading/...` tail stays one leaf. A topic with one segment after `Device/` is the leaf `document`. | `src/topic.rs:93-108` |
+| `Reply` envelope | `command` (echo), `raw`, `error`, `instrument_errors[]`, `correlation_id`, `block{base64, format, sha}` | `src/recorder.rs:52-85`, `:331-355`; `src/askers/relay.rs:64-71` |
+| Bounce | A `Reply` text with `bounced`, `held:` or `no connected resource` is not kept and marks the unit offline. | `src/recorder.rs:152-155`, `src/bench.rs:327-333` |
+| Dead document | Empty payload, `connected` 0, `reachable` 0, or a dead word in `status`, `state` or `presence` | `src/bench.rs:303-322` |
+| Proof of life | A live `Reply` with `raw` or `instrument_errors`, or a live `Read` or `Reading/...` leaf | `src/bench.rs:324-343` |
+| `SelfTest` leaf | `hour` (required), `verdict`, `calibration{last, since_days, count}`; one row per unit and hour | `src/recorder.rs:388-393`, `src/store.rs:103-115` |
+| `Write` leaf | Counted only, not kept | `src/recorder.rs:366-369` |
+
+## QoS and session
+
+The subscription to the source filter uses QoS 0. The relay, record, focus, kill, arm and mute subscriptions use QoS 1 (`src/main.rs:124-130`). All queued output uses QoS 0 (`src/main.rs:197`). The agent beat uses QoS 1, retained (`src/main.rs:189`). The session name is `capture-recorder` / `recorder` (`src/main.rs:100`).
+
+## Instrument library fields
+
+| Field | Use | Kept at |
+|---|---|---|
+| `endpoints.{get,nab,set,do}.<name>.scpi`, `scpi_fast` | The command; `scpi_fast` wins | `src/library.rs:36-44` |
+| `args`, `unverified`, `retired` | Exclude a command | `src/askers/nabber.rs:62-63`, `reader.rs:77` |
+| `returns.unit`, `returns.fields[{name,unit}]` | Units and leaf names; one field for each query in a stack | `reader.rs:71-95` |
+| `nab.UTOPIA.utopia.asks[]`, `returns.readings[{command,fields}]` | One grouped query that round robin uses instead of single measurements | `round_robin.rs:73-118` |
+| `channels` | Scope channel count | `library.rs:85-90` |
+
+## Instrument wire (SCPI through the plugin)
+
+The recorder sends only library text, plus these: `:CHAN<n>:DISP?` (`tracer.rs:259`), `:WAV:SOUR <src>;:WAV:FORM BYTE;:WAV:POIN <n>;<preamble query>` (`tracer.rs:383`), the timebase range, `DIGitize` and `RUN` forms that the library declares (zoom ladder, `tracer.rs:116-147`), and the model's own `:SYST:REM` after `+550` or "not allowed in local" (`askers/mod.rs:55-71`; at most once in 60 s). A model has one learner at a time.
+
+## Stored and published value formats
+
+| Value | Format | Kept at |
+|---|---|---|
+| Reading leaf | `{"value","unit","command"}` as text | `src/rig.rs:37-51` |
+| `reads` rows for one answer set | leaf `Read` or `Nab`: `{"command", "leaves"{leaf: text}}`; round robin and traces use the leaf name | `src/recorder.rs:516-519`, `:557-565` |
+| Gap | A `NULL` value for each fresh leaf, plus `attention` `presence`/`offline` | `src/recorder.rs:236-250` |
+| Leaf names | `Nab/<setting>`, `Reading/<endpoint>/<field>`, `Reading/RoundRobin/<FUNC>` (`:` becomes `_`), `Reading/UTOPIA/<command>/<field>`, `Trace/CHAN<n>`, `Trace/<TRACE<n> or FDATA>`, `Trace/Zoom/<level>/CHAN<n>` | `askers/` |
+| Waveform trace | `{source, points[], start, stop, x_increment, y_increment, y_origin, y_reference, preamble{}, zoom?, level?, range?}` | `tracer.rs:95-103`, `:430-443` |
+| Spectrum sweep | `{source, points[0..255], start, stop, x_unit:"Hz", x_increment, y_increment, y_origin, y_reference, min, max}` | `askers/sweep.rs:136-156` |
+| `RigSnapshot` | `device`=1, `ts`=2, `readings`=3, `leaves`=4; `Leaf{name=1, value=2, unit=3, command=4, kind=5, number=6}`; kind 0 text, 1 scalar; zlib level 6 | `src/rig.rs:54-127` |
+| `agent` table document (name `recorder`) | `agent, recording, focus, focus_scale, killed, armed, offline, skipped, repeats, screens, nabs, reading, round_robin, traces, relay, database, library, note, counts, devices, with_readings, rig_every_s, rig_other_every_s, keep_days, keep_reads_days, source` | `src/bench.rs:483-516` |
+
+## SQLite columns
+
+`reads(ts, device, leaf, value)`, `rigs(ts, device, readings, state)`, `attention(ts, device, leaf, word, was)`, `screens(ts, device, sha, format, bytes)`, `blobs(sha, format, data)`, `nab_known(device, command, ok, why, ts)`, `agent(name, ts, doc)`, `selftests(hour, device, ts, verdict, calibrated, since_days, cal_count, doc)`, `sessions(ts, recording, why)`, `muted(device, leaf, since, why, by)` (`src/store.rs:15-35`). `reads` are pruned after `keep_reads_days`; `rigs`, `attention` and `screens` after `keep_days`; prune runs once in 1 hour (`store.rs:211-217`, `recorder.rs:637-642`).
+
+## Defaults and value syntax of `[captures]`
+
+`database=/data/captures/captures.sqlite`, `keep_days=7`, `keep_reads_days=2`, `rig_every_s=10`, `rig_other_every_s=300`, `trust_s=300`, `relay_ttl_s=5`, `relay_timeout_s=10`, `repeat_count=10` (minimum 2), `read_active_every_s=5`, `read_idle_every_s=30`, `trace_zoom_factor=10` (minimum 1.01) (`src/config.rs:183-241`). Booleans: `0/false/no/off` and `1/true/yes/on`. `nab_devices`, `trace_devices`, `screen_devices`, `screen_models` are `key=value;key=value`; the value `off` or `none` switches that unit off. Regex keys are case-insensitive; a bad regex gives the default (`config.rs:92-104`). `setups_file` is in the folder of the database (`src/main.rs:82`).
+
+## Files and process
+
+- If the database path cannot open, the recorder uses `$HOME/.cache/apkaudio/captures.sqlite`, or `/tmp/captures.sqlite` (`src/main.rs:74-75`).
+- The health file receives the unix time each second (`src/main.rs:194`). `--health` returns the runner's check (`src/main.rs:65-66`).
+- If `APK_RECORDER_CONFIG` is not set, the path is the crate `config.ini`, else `/app/config.ini` (`src/main.rs:45-51`). Library default: `../../INSTRUMENTS` beside the crate (`src/main.rs:54-58`).
+
+## Audit coverage
+
+Read for this audit (comment-only and blank lines and `#[cfg(test)]` modules skipped): `.gitignore`, `README.md`, `Docker/Dockerfile`, `Docker/docker-compose.yml`, `SRC/.dockerignore`, `SRC/Cargo.toml`, `SRC/config.ini` (keys and values), and all of `SRC/src/`.
+
+Not read: `SRC/Cargo.lock`; the test modules; `contracts/proto/capture_rig.proto` and the SDK crates (not in this repository).
 
 ## Names in the source that are not contracts
 

@@ -1,5 +1,7 @@
 # CAPTURE.Recorder
 
+**Read:** [Manual](Documentation/%F0%9F%A7%A9Manual%20and%20Artifacts/MANUAL.md) · [Contracts](Documentation/%F0%9F%A4%9DStandards%20and%20Protocols/CONTRACTS.md) · [Character](Documentation/%F0%9F%8F%9BPhilosophy/CHARACTER.md) · [Ideas](Documentation/%F0%9F%92%A1Notes%20and%20Ideas/DEVELOPMENT-IDEAS.md)
+
 **Wiki:** [Documentation/README.md](Documentation/README.md) — principles, architecture, delivery.
 
 The bench's **data recorder** (`apkaudio-capture-recorder`) as its own container:
@@ -17,7 +19,7 @@ OsApi now only **reads** the file this writes (`WEB.OsApi/SRC/capture_store.py`)
 | | |
 |---|---|
 | **Recipe** | `Docker/Dockerfile`, `Docker/docker-compose.yml` |
-| **Source** | `SRC/` (this repository — https://github.com/LikeDotAudio/APK.audio.Docker.APK.capture.Recorder.git) — the `apkaudio-capture-recorder` crate, its own empty `[workspace]`, `apkaudio-contracts` + `apk-plugin-runner` from the APK.plugin.SDK git tag `sdk-v2.0` |
+| **Source** | `SRC/` (this repository — https://github.com/LikeDotAudio/APK.audio.Docker.APK.capture.Recorder.git) — the `apkaudio-capture-recorder` crate, its own empty `[workspace]`, `apkaudio-contracts` + `apk-plugin-runner` from the APK.plugin.SDK git tag `sdk-v2.5` |
 | **Build context** | this stack's `SRC/` alone (`context: ../SRC`), trimmed by `SRC/.dockerignore`; `cargo build --release --locked` |
 | **Talks to** | the broker only (`broker:1883` on `apk-audio_default`; `APK_MQTT_USERNAME` / `APK_MQTT_PASSWORD` passed through) |
 | **Reads** | the instrument library, bind-mounted read-only at `/library` from `PODS/POD.THICK/INSTRUMENTS` — every command it sends comes from a model's own `<Model>.api.json` |

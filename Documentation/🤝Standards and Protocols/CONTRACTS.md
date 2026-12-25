@@ -83,3 +83,11 @@ Image `capture-recorder:local`, container `Agent-CAPTURE_RECORDER`, user `10001:
 | Repeats and relay | `repeat_count`, `mute_proof_every_s`, `mute_ask_every_s`, `repeat_problem_ttl_s`, `relay_ttl_s`, `relay_timeout_s` |
 
 `APKOS_CAPTURES_<KEY>` replaces one key. The compose file passes `APK_MQTT_HOST=broker` and `APK_MQTT_PORT=1883`.
+
+## Names in the source that are not contracts
+
+The source holds these names. Each one is not a contract, for the reason given.
+
+| Name | File and line | Why |
+|---|---|---|
+| `APK.audio/System/Protocols/visa/Device/DMM/34401A/Dev7` | `SRC/src/bench.rs:989` | test value in unit test code: instance of pattern `APK.audio/System/Protocols/<protocol>/Device/<device path>` |

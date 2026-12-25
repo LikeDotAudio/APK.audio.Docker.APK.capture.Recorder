@@ -62,3 +62,24 @@ Image `capture-recorder:local`, container `Agent-CAPTURE_RECORDER`, user `10001:
 ## Dependencies
 
 `apkaudio-contracts` and `apk-plugin-runner` from `APK.plugin.SDK` tag `sdk-v2.5`; `rumqttc`, `prost`, `rusqlite` (bundled), `flate2` (`SRC/Cargo.toml`).
+
+## Log and setups
+
+| Contract | Value | Kept at |
+|---|---|---|
+| Publishes `APK.audio/System/Log/capture-recorder/warn` | one log line when a unit starts to repeat, not retained | `src/repeats.rs:344-346` |
+| Reads `setups.sqlite` (`[captures] setups_file`) | table `setups` (`device`, `ts`, `doc`), written by WEB.OsApi; the newest document per device goes out as the `Setup` slot | `src/store.rs:294-300` |
+
+## `config.ini` keys, `[captures]` (`src/config.rs`)
+
+| Group | Keys |
+|---|---|
+| Store | `database`, `keep_days`, `keep_reads_days`, `rig_every_s`, `rig_other_every_s`, `record_other`, `setups_file`, `max_value_bytes`, `max_rig_publish_bytes`, `status_every_s`, `state_leaves`, `trust_s` |
+| NAB ALL | `nab_all`, `nab_every_s`, `nab_settle_after`, `nab_settled_every_s`, `nab_timeout_s`, `nab_unverified`, `nab_max_backoff_s`, `nab_max_chars`, `nab_skip`, `nab_devices` |
+| Round robin | `round_robin`, `round_robin_families`, `round_robin_every_s`, `round_robin_timeout_s`, `round_robin_max_backoff_s`, `round_robin_skip` |
+| Read always | `read_all`, `read_active_every_s`, `read_idle_every_s`, `read_timeout_s` |
+| Traces | `traces`, `trace_every_s`, `trace_points`, `trace_timeout_s`, `trace_devices`, `trace_zoom`, `trace_zoom_every_s`, `trace_zoom_factor` |
+| Screens | `screens`, `screen_ladder`, `screen_timeout_s`, `screen_max_backoff_s`, `screen_models`, `screen_devices` |
+| Repeats and relay | `repeat_count`, `mute_proof_every_s`, `mute_ask_every_s`, `repeat_problem_ttl_s`, `relay_ttl_s`, `relay_timeout_s` |
+
+`APKOS_CAPTURES_<KEY>` replaces one key. The compose file passes `APK_MQTT_HOST=broker` and `APK_MQTT_PORT=1883`.
